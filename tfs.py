@@ -357,12 +357,13 @@ def set_workitem_tag(url: str, tag: str, present: bool) -> bool:
     has = any(t.lower() == tag.lower() for t in tags)
     if has == present:
         return False
-    tags = tags + [tag] if present else [t for t in tags if t.lower() != tag.lower()]
     # Для System.Tags операция add только добавляет теги к уже стоящим (снять тег так нельзя: TFS отвечает 200
     # без изменений), replace заменяет весь список. Тег снимается, только когда поле заполнено, - replace применим.
-    op = "add" if present else "replace"
+    # В add передается только новый тег: TFS проверяет определение каждого переданного тега, и устаревшее
+    # определение одного из уже стоящих тегов (TagDefinitionNotFoundException) не должно мешать поставить новый.
+    op, value = ("add", tag) if present else ("replace", "; ".join(t for t in tags if t.lower() != tag.lower()))
     r = s.patch(f"{collection}/_apis/wit/workitems/{item_id}", params={"api-version": API_VERSION},
-                data=json.dumps([{"op": op, "path": "/fields/System.Tags", "value": "; ".join(tags)}]),
+                data=json.dumps([{"op": op, "path": "/fields/System.Tags", "value": value}]),
                 headers={"Content-Type": "application/json-patch+json"})
     if not r.ok:
         raise RuntimeError(f"Не удалось {'поставить' if present else 'снять'} тег {tag} карточки #{item_id}: "
@@ -483,16 +484,6 @@ def load_workitem(url: str, with_comments: bool = True) -> WorkItem:
                     board_column=fields.get("System.BoardColumn") or "")
 
 
-def same_person(a: dict | None, b: dict | None) -> bool:
-    """Один ли это пользователь: IdentityRef сравниваются по id, иначе по uniqueName, иначе по displayName."""
-    if not a or not b:
-        return False
-    for key in ("id", "uniqueName", "displayName"):
-        if a.get(key) and b.get(key):
-            return a[key].lower() == b[key].lower()
-    return False
-
-
 PR_ARTIFACT_PREFIX = "vstfs:///git/pullrequestid/"  # Связь с pull request в секции Development
 COMMIT_ARTIFACT_PREFIX = "vstfs:///git/commit/"  # Связь с коммитом в секции Development
 
@@ -606,7 +597,7 @@ class TextEdit:
 @dataclass
 class History:
     comments: list[tuple[dict, str]]  # (автор - IdentityRef, HTML комментария), от старых к новым
-    text_edits: list[TextEdit]  # Дополнения текстовых полей карточки, от старых к новым
+    text_edits: list[TextEdit]  # Дополнения текстовых полей карточки (без текста при создании), от старых к новым
     last_assigned_to: dict | None  # Последний, кто был указан в Assigned To (сейчас поле может быть пустым)
     description_editor: dict | None = None  # Последний, кто изменял текстовые поля карточки (TEXT_FIELDS)
     # Столбец доски (в нижнем регистре) -> последний, кто перенес в него карточку
@@ -643,14 +634,16 @@ def load_history(item: WorkItem) -> History:
     последний, кто правил текстовые поля, и кто последним переносил карточку в каждый столбец, по истории изменений."""
     s = _session()
     edits, assigned, editor, movers = [], None, None, {}
-    for update in _get_updates(s, item.collection, item.id):
+    for number, update in enumerate(_get_updates(s, item.collection, item.id)):
         author = _identity_ref(update.get("revisedBy")) or {}
         fields = update.get("fields") or {}
         for name, caption in TEXT_FIELDS.items():
             change = fields.get(name)
             if isinstance(change, dict) and author and change.get("oldValue") != change.get("newValue"):
                 editor = author
-            if isinstance(change, dict) and (added := _added_text(change.get("oldValue"), change.get("newValue"))):
+            # Текст, с которым карточку создали, - исходное описание бага, а не его дополнение.
+            if number and isinstance(change, dict) and (
+                    added := _added_text(change.get("oldValue"), change.get("newValue"))):
                 edits.append(TextEdit(author, caption, added))
         # Когда ответственного убирают, newValue пустое, а oldValue - тот, кто был указан последним.
         if isinstance(change := fields.get("System.AssignedTo"), dict):

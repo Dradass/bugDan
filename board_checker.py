@@ -16,7 +16,7 @@ import bug_fixer
 from bug_fixer import TODO_COLUMN, ask_claude, usage_summary
 from tfs import (COMMENT_PREFIX, History, PullRequest, WorkItem, add_workitem_comment, get_pull_request, html_to_text,
                  linked_commits, linked_pull_requests, load_history, load_workitem, mention_html, move_to_board_column,
-                 same_person, set_workitem_tag)
+                 set_workitem_tag)
 
 # Тег карточки, при котором выполняются проверки ("AICheck"); пустой, None или не задан - проверяются все баги
 CHECK_TAG = None
@@ -25,9 +25,9 @@ WARNING_TAG = "AIWarning"
 ANALYSIS_COLUMN, READY_FOR_DEV_COLUMN = "Analysis", "ReadyForDev"
 READY_FOR_TESTING_COLUMN, CLOSED_COLUMN = "ReadyForTesting", "Closed"
 FINALIZING_COLUMN = "Finalizing"  # Куда возвращается закрытая карточка, если ее решение не подтверждено
-# Модель, которая оценивает объяснение ответственного, почему баг не будет исправлен; None - bug_fixer.SLUG_MODEL
+# Модель, которая оценивает объяснение в карточке, почему баг не будет исправлен; None - bug_fixer.SLUG_MODEL
 DECISION_MODEL: str | None = None
-MAX_NOTES = 20000  # Сколько последних символов комментариев и дополнений ответственного передается Claude
+MAX_NOTES = 20000  # Сколько последних символов комментариев и дополнений текста бага передается Claude
 DESCRIPTION_MODEL: str | None = None  # Модель, которая оценивает, можно ли воспроизвести баг по описанию; None - bug_fixer.MODEL
 MAX_DESCRIPTION = 20000  # Сколько первых символов описания бага передается Claude
 MAX_REFERENCES = 3  # Сколько карточек, на которые ссылается описание бага, передается Claude
@@ -39,8 +39,8 @@ PR_LINK_RE = re.compile(r"https?://[^\s\"'<>]+/_git/[^/\s\"'<>]+/pullrequest/\d+
 COMMIT_LINK_RE = re.compile(r"https?://[^\s\"'<>]+/_git/[^/\s\"'<>]+/commit/[0-9a-f]{7,40}", re.IGNORECASE)
 
 DECISION_PROMPT = """Баг перенесен в столбец "{column}", но с ним не связаны pull request или коммит с исправлением.
-Ниже - комментарии ответственного за баг и текст, который он дописал в описание бага.
-Определи, объяснил ли ответственный, почему баг не будет исправлен (например: не воспроизводится, дубликат,
+Ниже - комментарии к багу и текст, который дописали в описание бага, с указанием авторов.
+Определи, объяснил ли кто-либо из них, почему баг не будет исправлен (например: не воспроизводится, дубликат,
 поведение соответствует замыслу, уже исправлен в другой задаче, проблема в данных или настройках).
 Первой строкой ответь только "ДА" или "НЕТ", второй строкой - обоснование одним предложением.
 
@@ -96,7 +96,7 @@ MISSING_DECISION_COMMENT = """{person}, карточка перенесена в
 {abandoned}Нужно одно из:<br>
 1. Связанный pull request (не отмененный) или коммит с исправлением в разделе Development - их нет.<br>
 2. Ссылка на pull request (не отмененный) или коммит в комментариях - ее нет.<br>
-3. Объяснение ответственного в комментарии или в тексте бага, почему баг не будет исправлен - {explanation}.<br>
+3. Объяснение в комментарии или в тексте бага, почему баг не будет исправлен - {explanation}.<br>
 Добавьте недостающую информацию.{moved}{override}"""
 
 # Дописывается к MISSING_DECISION_COMMENT при переносе в Closed: карточка возвращается в Finalizing,
@@ -240,39 +240,40 @@ def commit_evidence(item: WorkItem, history: History) -> str | None:
     return None
 
 
-def assignee_notes(person: dict, history: History) -> list[str]:
-    """Комментарии ответственного (кроме комментариев бота) и текст, который он дописал в поля бага."""
+def person_name(person: dict | None) -> str:
+    """Имя человека из IdentityRef для текста промпта."""
+    return (person or {}).get("displayName") or (person or {}).get("uniqueName") or "?"
+
+
+def decision_notes(history: History) -> list[str]:
+    """Комментарии карточки (кроме комментариев бота) и текст, который дописали в поля бага, с авторами."""
     notes = []
     for author, text in history.comments:
         text = html_to_text(text)
-        if same_person(author, person) and not text.startswith(COMMENT_PREFIX.strip()):
-            notes.append(f"Комментарий:\n{text}")
-    notes += [f'Дописано в поле "{e.field}":\n{e.added}' for e in history.text_edits if same_person(e.author, person)]
+        if not text.startswith(COMMENT_PREFIX.strip()):
+            notes.append(f"Комментарий ({person_name(author)}):\n{text}")
+    notes += [f'Дописано в поле "{e.field}" ({person_name(e.author)}):\n{e.added}' for e in history.text_edits]
     return notes
 
 
-def assignee_explanation(item: WorkItem, history: History, column: str) -> tuple[str | None, str]:
-    """(обоснование Claude, если последний ответственный объяснил, почему баг не будет исправлен, иначе None;
-    чего не хватает в его записях - для комментария в карточку). column - столбец, в который перенесли карточку."""
-    person = history.last_assigned_to
-    if not person:
-        return None, "у карточки ни разу не был указан ответственный"
-    name = person.get("displayName") or person.get("uniqueName")
-    notes = assignee_notes(person, history)
+def decision_explanation(item: WorkItem, history: History, column: str) -> tuple[str | None, str]:
+    """(обоснование Claude, если кто-либо в комментарии или дополнении текста бага объяснил, почему баг
+    не будет исправлен, иначе None; чего не хватает - для комментария в карточку).
+    column - столбец, в который перенесли карточку."""
+    notes = decision_notes(history)
     if not notes:
-        return None, f"ответственный ({name}) не оставил комментариев и не дополнял текст бага"
+        return None, "в карточке нет комментариев и дополнений текста бага"
     prompt = DECISION_PROMPT.format(column=column, id=item.id, title=item.title,
                                     notes="\n\n".join(notes)[-MAX_NOTES:])
     res = ask_claude(Path(__file__).resolve().parent, prompt, DECISION_MODEL or bug_fixer.SLUG_MODEL, tools="",
                      max_turns=1)
-    log.info("Карточка %s: оценка объяснения ответственного: %s", item.id, usage_summary(res))
+    log.info("Карточка %s: оценка объяснения решения бага: %s", item.id, usage_summary(res))
     answer = res["result"]
     verdict, _, reason = answer.strip().partition("\n")
     reason = reason.strip() or verdict
     if re.sub(r"\W", "", verdict).upper() != "ДА":
-        return None, (f"в комментариях и дополнениях текста бага ответственного ({name}) нет объяснения, "
-                      f"почему баг не будет исправлен: {reason}")
-    return f"объяснение ответственного {name}: {reason}", ""
+        return None, f"в комментариях и дополнениях текста бага нет объяснения, почему баг не будет исправлен: {reason}"
+    return f"объяснение в карточке: {reason}", ""
 
 
 def mention(url: str, person: dict | None) -> str:
@@ -329,13 +330,13 @@ def missing_decision_comment(url: str, person: dict | None, column: str, missing
 
 @dataclass
 class SolveEvidence:
-    """Чем подтверждено решение бага: не отмененными pull request, коммитом или объяснением ответственного,
+    """Чем подтверждено решение бага: не отмененными pull request, коммитом или объяснением в карточке,
     почему баг не будет исправлен. Заполняется только первое найденное по этому порядку."""
     pull_requests: list[PullRequest] = field(default_factory=list)  # Не отмененные
     abandoned: list[PullRequest] = field(default_factory=list)  # Отмененные
     commit: str | None = None
     explanation: str | None = None
-    missing: str = ""  # Чего не хватает в записях ответственного, если решение не подтверждено
+    missing: str = ""  # Почему не подошли комментарии и дополнения текста бага, если решение не подтверждено
 
     @property
     def found(self) -> bool:
@@ -348,7 +349,7 @@ class SolveEvidence:
 
 
 def get_solve_evidence(item: WorkItem, history: History, column: str) -> SolveEvidence:
-    """Ищет подтверждение решения бага: pull request (не отмененные), затем коммит, затем объяснение ответственного
+    """Ищет подтверждение решения бага: pull request (не отмененные), затем коммит, затем объяснение в карточке
     (требует запроса к Claude). column - столбец, в который перенесли карточку."""
     prs = pull_requests(item, history)
     evidence = SolveEvidence(pull_requests=[pr for pr in prs if pr.status != "abandoned"],
@@ -358,7 +359,7 @@ def get_solve_evidence(item: WorkItem, history: History, column: str) -> SolveEv
     evidence.commit = commit_evidence(item, history)
     if evidence.commit:
         return evidence
-    evidence.explanation, evidence.missing = assignee_explanation(item, history, column)
+    evidence.explanation, evidence.missing = decision_explanation(item, history, column)
     return evidence
 
 
@@ -406,7 +407,7 @@ def check_solve_evidence(item: WorkItem, url: str, history: History, column: str
 def check_decision(bug_id: int, url: str) -> None:
     """Карточка перенесена в Ready for testing: проверка, что в ней есть информация о решении бага - pull request
     (не отмененный) или коммит, связанные в секции Development или по ссылке из комментария, либо объяснение
-    ответственного, почему баг не будет исправлен. Если ее нет, в карточку добавляется комментарий.
+    в комментарии или тексте бага, почему баг не будет исправлен. Если ее нет, в карточку добавляется комментарий.
     Проверка идет в фоне."""
     _submit_check(partial(check_solve_evidence, column=READY_FOR_TESTING_COLUMN), bug_id, url,
                   READY_FOR_TESTING_COLUMN, "проверка решения бага")
@@ -426,7 +427,7 @@ def _check_closing(item: WorkItem, url: str, history: History) -> None:
 def check_closing(bug_id: int, url: str) -> None:
     """Карточка перенесена в Closed: проверка, что ее pull request завершены (отмененные не учитываются),
     а если их нет или все отменены - что баг исправлен
-    коммитом или ответственный объяснил, почему баг не будет исправлен. Если pull request не завершены или нет
+    коммитом или в карточке объяснено, почему баг не будет исправлен. Если pull request не завершены или нет
     ни pull request, ни коммита, ни объяснения, карточка возвращается в Finalizing, а в нее добавляется комментарий.
     Проверка идет в фоне."""
     _submit_check(_check_closing, bug_id, url, CLOSED_COLUMN, "проверка закрытия бага")
