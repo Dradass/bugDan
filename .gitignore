@@ -26,3 +26,6 @@ logs/
 
 # Конфиг прокси LiteLLM с адресом и ключом сервера модели (шаблон - litellm.example.yaml)
 litellm.yaml
+
+# Локальные правила бэкпорта для Claude
+backport_rules.md

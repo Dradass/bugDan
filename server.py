@@ -1,7 +1,7 @@
 """HTTP-сервер для service hook TFS: исправляет баг, User Story или Task (bug_fixer.fix_bug), когда на карточке
-оказываются тег AIFix и тег репозитория. Теги репозиториев, пути до них, необязательные файлы правил Claude,
+оказываются тег AIFix и тег репозитория. Теги репозиториев, пути до них, необязательные файлы правил Claude (один или несколько),
 ветки по умолчанию и хосты TFS, на которые разрешены запросы, задаются в config.json:
-{"tfs_hosts": ["<хост>"], "tags": {"<тег>": {"repo": "<путь>", "rule": "<файл правила>", "default_branch": "<ветка>"}}}.
+{"tfs_hosts": ["<хост>"], "tags": {"<тег>": {"repo": "<путь>", "rule": "<файл правила>" или ["<файл правила>", ...], "default_branch": "<ветка>"}}}.
 
 Подписка в TFS: Project Settings -> Service hooks -> Web Hooks, событие "Work item updated",
 фильтры: тег AIFix, измененное поле Tags. Тег репозитория проверяет сервер.
@@ -261,17 +261,18 @@ class TimestampWriter:
 
 class Repo(NamedTuple):
     path: Path  # Путь до репозитория решения
-    rule: Path | None  # Файл с правилом написания кода для Claude; None - без правила
-    rule_text: str | None  # Текст правила, прочитанный при запуске сервера; None - без правила
+    rules: tuple[Path, ...]  # Файлы с правилами написания кода для Claude; пусто - без правил
+    rule_text: str | None  # Текст правил, прочитанный при запуске сервера; None - без правил
     default_branch: str | None  # Базовая ветка, если в карточке и ее родителе ветка не найдена; None - не задана
     backport_branches: tuple[str, ...] = ()  # Ветки версий для бэкпорта по тегу AIBackport
 
 
 def read_repos(path: Path) -> dict[str, Repo]:
     """Репозитории по тегам (в нижнем регистре) из секции "tags" конфига:
-    {"<тег>": {"repo": "<путь>", "rule": "<файл правила, необязательно>", "default_branch": "<ветка, необязательно>",
-    "backport_branches": ["<ветка версии>", ...] - необязательно}}.
-    Относительный путь до файла правила считается от папки конфига. Если ветка не задана - None."""
+    {"<тег>": {"repo": "<путь>", "rule": "<файл правила>" или ["<файл правила>", ...] - необязательно,
+    "default_branch": "<ветка, необязательно>", "backport_branches": ["<ветка версии>", ...] - необязательно}}.
+    Относительные пути до файлов правил считаются от папки конфига, тексты правил объединяются по порядку.
+    Если ветка не задана - None."""
     try:
         tags = json.loads(path.read_text(encoding="utf-8-sig"))["tags"]
     except (OSError, ValueError, KeyError, TypeError) as e:
@@ -290,13 +291,13 @@ def read_repos(path: Path) -> dict[str, Repo]:
         repo = item.get("repo")
         if not isinstance(repo, str) or not Path(repo).is_dir():
             raise SystemExit(f'В {path} для тега {tag!r} в "repo" указан несуществующий путь {repo!r}')
-        rule = item.get("rule") or None
-        rule_text = None
-        if rule is not None:
-            if not isinstance(rule, str):
-                raise SystemExit(f'В {path} для тега {tag!r} в "rule" должен быть путь до файла')
-            rule = (path.parent / rule).resolve()
-            rule_text = read_rule(rule)
+        rules = item.get("rule") or []
+        if isinstance(rules, str):
+            rules = [rules]
+        if not isinstance(rules, list) or not all(isinstance(r, str) and r.strip() for r in rules):
+            raise SystemExit(f'В {path} для тега {tag!r} в "rule" должен быть путь до файла или список путей')
+        rules = tuple(dict.fromkeys((path.parent / r.strip()).resolve() for r in rules))
+        rule_text = "\n\n".join(text for text in map(read_rule, rules) if text) or None
         branch = item.get("default_branch") or None
         if branch is not None:
             if not isinstance(branch, str) or not branch.strip():
@@ -307,7 +308,7 @@ def read_repos(path: Path) -> dict[str, Repo]:
                                                               for b in backport_branches):
             raise SystemExit(f'В {path} для тега {tag!r} в "backport_branches" должен быть список имен веток')
         backport_branches = tuple(dict.fromkeys(b.strip().removeprefix("refs/heads/") for b in backport_branches))
-        repos[key] = Repo(Path(repo), rule, rule_text, branch, backport_branches)
+        repos[key] = Repo(Path(repo), rules, rule_text, branch, backport_branches)
     return repos
 
 
@@ -383,7 +384,7 @@ class Runner:
         # Вывод bug_fixer (print) пишется в лог запуска. Запуски идут по одному, поэтому подмена stdout не мешает другим.
         with log_file.open("w", encoding="utf-8") as f, redirect_stdout(out := TimestampWriter(f)), redirect_stderr(out):
             print(f"bug-url: {url}\ntag: {tag}\nrepo-path: {repo.path}\nallow-duplicate: {allow_duplicate}\n"
-                  f"claude-rule: {repo.rule or '-'}\ndefault-branch: {repo.default_branch or '-'}\n"
+                  f"claude-rules: {', '.join(map(str, repo.rules)) or '-'}\ndefault-branch: {repo.default_branch or '-'}\n"
                   f"require-branch: {require_branch}\n")
             comment = CardComment(url)
             if by_fix_tag:
@@ -600,7 +601,7 @@ def main():
     server = HookServer((HOST, PORT), cfg, Runner(repos, FIX_LOG_DIR))
     log.info("Жду события на http://%s:%s%s и %s, теги %s, %s и теги репозиториев: %s", HOST, PORT, HOOK_PATH,
              CHECK_PATH, TRIGGER_TAG, CHECK_TAG or "проверка всех багов без тега",
-             "; ".join(f"{t} -> {r.path} (правило Claude {r.rule or 'не задано'}, ветка по умолчанию {r.default_branch or 'не задана'}, "
+             "; ".join(f"{t} -> {r.path} (правила Claude {', '.join(map(str, r.rules)) or 'не заданы'},ветка по умолчанию {r.default_branch or 'не задана'}, "
                        f"ветки бэкпорта {', '.join(r.backport_branches) or 'не заданы'})"
                        for t, r in repos.items()))
     log.info("Хосты TFS, на которые разрешены запросы: %s", ", ".join(tfs_hosts))
