@@ -326,26 +326,46 @@ def add_workitem_comment(url: str, html: str) -> None:
 EDIT_COMMENTS_API_VERSION = "7.1-preview.4"  # Новый API комментариев: создание с номером и правка комментария
 
 
-def create_workitem_comment(url: str, html: str) -> int:
+def create_workitem_comment(url: str, html: str, prefix: str = COMMENT_PREFIX) -> int:
     """Добавляет комментарий (HTML) в карточку и возвращает его номер для update_workitem_comment.
-    Комментарий начинается с COMMENT_PREFIX."""
+    Комментарий начинается с prefix."""
     collection, project, item_id = parse_workitem_url(url)
     r = _session().post(f"{collection}/{project}/_apis/wit/workItems/{item_id}/comments",
-                        params={"api-version": EDIT_COMMENTS_API_VERSION}, json={"text": COMMENT_PREFIX + html})
+                        params={"api-version": EDIT_COMMENTS_API_VERSION}, json={"text": prefix + html})
     if not r.ok:
         raise RuntimeError(f"Не удалось добавить комментарий в карточку #{item_id}: "
                            f"HTTP {r.status_code} {r.text[:500]}")
     return r.json()["id"]
 
 
-def update_workitem_comment(url: str, comment_id: int, html: str) -> None:
-    """Заменяет текст комментария карточки, созданного create_workitem_comment. Текст начинается с COMMENT_PREFIX."""
+def update_workitem_comment(url: str, comment_id: int, html: str, prefix: str = COMMENT_PREFIX) -> None:
+    """Заменяет текст комментария карточки, созданного create_workitem_comment. Текст начинается с prefix."""
     collection, project, item_id = parse_workitem_url(url)
     r = _session().patch(f"{collection}/{project}/_apis/wit/workItems/{item_id}/comments/{comment_id}",
-                         params={"api-version": EDIT_COMMENTS_API_VERSION}, json={"text": COMMENT_PREFIX + html})
+                         params={"api-version": EDIT_COMMENTS_API_VERSION}, json={"text": prefix + html})
     if not r.ok:
         raise RuntimeError(f"Не удалось изменить комментарий {comment_id} карточки #{item_id}: "
                            f"HTTP {r.status_code} {r.text[:500]}")
+
+
+def find_workitem_comment(url: str, start: str) -> tuple[int, str] | None:
+    """(номер, HTML) самого старого комментария карточки, текст которого начинается с start;
+    None, если такого комментария нет. Номер подходит для update_workitem_comment."""
+    collection, project, item_id = parse_workitem_url(url)
+    s = _session()
+    params = {"api-version": EDIT_COMMENTS_API_VERSION}
+    found = []
+    while True:
+        r = s.get(f"{collection}/{project}/_apis/wit/workItems/{item_id}/comments", params=params)
+        if not r.ok:
+            raise RuntimeError(f"Не удалось получить комментарии карточки #{item_id}: "
+                               f"HTTP {r.status_code} {r.text[:500]}")
+        data = r.json()
+        found += [(c["id"], c.get("text") or "") for c in data.get("comments", [])
+                  if html_to_text(c.get("text") or "").startswith(start)]
+        if not data.get("continuationToken"):
+            return min(found, default=None)
+        params["continuationToken"] = data["continuationToken"]
 
 
 def set_workitem_tag(url: str, tag: str, present: bool) -> bool:
