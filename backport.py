@@ -3,8 +3,12 @@
 Когда карточку бага с тегом AIBackport переносят в столбец Finalizing (или ставят тег на карточку в Finalizing),
 изменения связанного с ней pull request или коммита переносятся в каждую ветку из "backport_branches" репозитория
 в config.json: создается ветка <ветка исправления>-<ветка версии>, в нее коммитятся изменения, и создается
-pull request в ветку версии. После обработки тег AIBackport снимается, чтобы его можно было поставить снова."""
+pull request в ветку версии. После обработки тег AIBackport снимается, чтобы его можно было поставить снова.
+
+Если для репозитория заданы правила ("rule" в config.json), Claude по ним выбирает файлы, которые не нужно
+переносить (например, changelog), а конфликты, оставшиеся после git apply --3way, разрешает с учетом этих правил."""
 import html
+import json
 import logging
 import re
 import shutil
@@ -16,7 +20,9 @@ from pathlib import Path
 import requests
 
 from board_checker import COMMIT_LINK_RE, FINALIZING_COLUMN, links_in_comments, mention, pull_requests
-from bug_fixer import REPO_LOCK, branch_prefix, check_repo, git, pr_template, remote_branches
+import bug_fixer
+from bug_fixer import (COMMENTS_RULE, REPO_LOCK, ask_claude, branch_prefix, check_repo, git, pr_template,
+                       remote_branches, usage_summary)
 from tfs import (History, WorkItem, add_workitem_comment, create_pull_request, get_commit,
                  linked_commits, load_history, load_workitem, mention_html, repository_id, set_workitem_tag)
 
@@ -44,7 +50,40 @@ OTHER_REPO_COMMENT = """{person}, бэкпорт не выполнен: {kind} <
 ERROR_COMMENT = """{person}, бэкпорт не выполнен из-за ошибки:<br>{error}"""
 
 RESULT_COMMENT = """{person}, {result} для бэкпорта изменений из {kind} <a href="{url}">{url}</a>:<br>
-{created}{failed}"""
+{created}{failed}{skipped}"""
+
+SKIP_PROMPT = """Изменения исправления бага переносятся (бэкпорт) из основной ветки в ветки выпущенных версий.
+Правила репозитория (в них могут быть правила бэкпорта):
+---
+{rules}
+---
+Измененные файлы:
+{files}
+
+Какие из этих файлов по правилам НЕ нужно переносить в ветки версий? Ответь только JSON-массивом путей
+из списка выше, без пояснений, например ["a/CHANGELOG.md"]. Если переносить нужно все файлы, ответь [].
+"""
+
+CONFLICT_PROMPT = """Ты работаешь в репозитории {repo}, в рабочей папке ветки версии {target}.
+В нее переносятся (бэкпорт) изменения исправления бага из {kind} {url} ("{title}").
+Изменения применены через git apply --3way, но в файлах остались конфликты (маркеры <<<<<<< ======= >>>>>>>):
+{files}
+{rules}Задача:
+1. Разреши конфликты в этих файлах: перенеси суть исправления в код ветки {target}, сохранив то, что есть
+   только в этой ветке. Если для ветки {target} что-то из изменений не подходит, адаптируй его под ее код.
+   {comments}
+2. Других файлов не меняй, вспомогательных файлов не создавай, коммитов не делай.
+3. В ответе кратко опиши, как разрешены конфликты. Текст попадет в описание pull request, поэтому пиши
+   без markdown-заголовков.
+"""
+
+RULES_PROMPT = """Правила репозитория, которые нужно соблюдать:
+---
+{rules}
+---
+"""
+
+CONFLICT_MARKER_RE = re.compile(r"^(<{7}|>{7})( |$)", re.MULTILINE)
 
 log = logging.getLogger("bugdan")
 
@@ -150,10 +189,13 @@ def backport(item: WorkItem, url: str, history: History, repos: dict) -> None:
                         source.url, ", ".join(sorted(targets)))
             return
         repo, repo_url, remote = found
+        _ensure_commits(repo.path, remote, source)
+        skipped = _skipped_files(repo.path, source, repo.rule_text, item.id)
         created, failed = [], []
         for target in repo.backport_branches:
             try:
-                pr_url = backport_branch(repo.path, repo_url, remote, source, target, item, url)
+                pr_url = backport_branch(repo.path, repo_url, remote, source, target, item, url, skipped,
+                                         repo.rule_text)
                 created.append((target, pr_url))
                 log.info("Карточка %s: бэкпорт в %s - %s", item.id, target, pr_url)
             except Exception as e:
@@ -167,13 +209,16 @@ def backport(item: WorkItem, url: str, history: History, repos: dict) -> None:
         created="".join(f'- {html.escape(t)}: <a href="{html.escape(u)}">{html.escape(u)}</a><br>'
                         for t, u in created),
         failed=("Не удалось создать pull request:<br>" if created else "")
-        + "".join(f"- {html.escape(t)}: {_error_html(e)}<br>" for t, e in failed)))
+        + "".join(f"- {html.escape(t)}: {_error_html(e)}<br>" for t, e in failed),
+        skipped=("По правилам бэкпорта не переносились: " + html.escape(", ".join(skipped)) + "<br>"
+                 if skipped else "")))
 
 
 def backport_branch(repo_path: Path, repo_url: str, remote: str, source: Source, target: str,
-                    item: WorkItem, url: str) -> str:
-    """Создает от ветки версии target ветку <ветка исправления>-<target> с изменениями source и pull request
-    из нее в target; возвращает ссылку на pull request. Ошибки - в BackportError или RuntimeError (git, TFS)."""
+                    item: WorkItem, url: str, skipped: list[str] = (), rules: str | None = None) -> str:
+    """Создает от ветки версии target ветку <ветка исправления>-<target> с изменениями source (без файлов skipped)
+    и pull request из нее в target; возвращает ссылку на pull request. Конфликты git apply разрешает Claude
+    с учетом правил rules. Ошибки - в BackportError или RuntimeError (git, TFS)."""
     heads = remote_branches(repo_path, remote)
     if target not in heads:
         raise BackportError(f"ветки {target} нет в репозитории")
@@ -190,19 +235,22 @@ def backport_branch(repo_path: Path, repo_url: str, remote: str, source: Source,
     if worktree.exists():
         raise BackportError(f"папка {worktree} уже существует, удалите ее")
     worktree.parent.mkdir(parents=True, exist_ok=True)
-    git("diff", "--binary", f"--output={patch}", *source.diff, cwd=repo_path)
+    git("diff", "--binary", f"--output={patch}", *source.diff, "--", *_exclude_pathspecs(skipped), cwd=repo_path)
     if not patch.stat().st_size:
         patch.unlink()
         raise BackportError(f"в {source.kind} нет изменений файлов")
 
     git("worktree", "add", "--detach", str(worktree), base_sha, cwd=repo_path)
+    resolution = ""
     try:
         try:
             git("apply", "--3way", str(patch), cwd=worktree)
         except RuntimeError as e:
-            conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=worktree).split()
-            raise BackportError("изменения не применились"
-                                + (": конфликты в файлах " + ", ".join(conflicts) if conflicts else f" - {e}"))
+            conflicts = git("diff", "--name-only", "--diff-filter=U", cwd=worktree).splitlines()
+            if not conflicts:
+                raise BackportError(f"изменения не применились - {e}")
+            resolution = _resolve_conflicts(worktree, repo_url, source, target, conflicts, rules, item.id)
+            git("add", "-A", cwd=worktree)
         if not git("diff", "--cached", "--name-only", cwd=worktree):
             raise BackportError("изменения уже есть в ветке")
         git("switch", "-c", branch, cwd=worktree)
@@ -218,12 +266,66 @@ def backport_branch(repo_path: Path, repo_url: str, remote: str, source: Source,
             pass
 
     description = f"Карточка: {url}\n\nБэкпорт в ветку {target} изменений из {source.kind} {source.url}."
+    if skipped:
+        description += "\n\nПо правилам бэкпорта не переносились: " + ", ".join(skipped)
+    if resolution:
+        description += f"\n\nКонфликты разрешены Claude:\n{resolution}"
     try:
         template = pr_template(repo_path, base_sha, target)
     except RuntimeError as e:
         log.warning("Карточка %s: не удалось прочитать шаблон описания pull request: %s", item.id, e)
         template = ""
     return create_pull_request(repo_url, branch, target, f"[{target}] {source.title}", description, template=template)
+
+
+def _exclude_pathspecs(paths) -> list[str]:
+    return [f":(exclude,literal){p}" for p in paths]
+
+
+def _skipped_files(repo: Path, source: Source, rules: str | None, bug_id: int) -> list[str]:
+    """Файлы изменений source, которые по правилам репозитория не нужно переносить (их выбирает Claude).
+    Без правил - пусто. Если Claude не ответил, бэкпорт не выполняется (BackportError)."""
+    files = git("diff", "--name-only", *source.diff, cwd=repo).splitlines()
+    if not rules or not files:
+        return []
+    prompt = SKIP_PROMPT.format(rules=rules, files="\n".join(files))
+    try:
+        res = ask_claude(repo, prompt, bug_fixer.SLUG_MODEL, tools="", max_turns=1)
+        log.info("Карточка %s: выбор файлов для бэкпорта: %s", bug_id, usage_summary(res))
+        match = re.search(r"\[.*\]", res["result"], re.DOTALL)
+        chosen = json.loads(match.group(0)) if match else None
+    except SystemExit as e:
+        raise BackportError(f"Claude не выбрал файлы для бэкпорта по правилам: {e.code}") from None
+    except ValueError as e:
+        raise BackportError(f"Claude вернул некорректный список файлов: {e}") from None
+    if not isinstance(chosen, list):
+        raise BackportError(f"Claude не вернул список файлов, которые не нужно переносить: {res['result'][:200]!r}")
+    skipped = [f for f in files if f in {str(c).strip() for c in chosen}]
+    if skipped:
+        log.info("Карточка %s: по правилам не переносятся: %s", bug_id, ", ".join(skipped))
+    if len(skipped) == len(files):
+        raise BackportError("по правилам бэкпорта переносить нечего: исключены все файлы " + ", ".join(files))
+    return skipped
+
+
+def _resolve_conflicts(worktree: Path, repo_url: str, source: Source, target: str, conflicts: list[str],
+                       rules: str | None, bug_id: int) -> str:
+    """Разрешает конфликты git apply в worktree через Claude; возвращает его описание разрешения."""
+    log.info("Карточка %s: конфликты в %s, разрешает Claude: %s", bug_id, target, ", ".join(conflicts))
+    prompt = CONFLICT_PROMPT.format(repo=repo_url, target=target, kind=source.kind, url=source.url,
+                                    title=source.title, files="\n".join(f"- {f}" for f in conflicts),
+                                    rules=RULES_PROMPT.format(rules=rules) if rules else "",
+                                    comments=COMMENTS_RULE)
+    try:
+        res = ask_claude(worktree, prompt, bug_fixer.MODEL, allow_edits=True)
+    except SystemExit as e:
+        raise BackportError("конфликты в файлах " + ", ".join(conflicts) + f" не разрешены: {e.code}") from None
+    log.info("Карточка %s: разрешение конфликтов в %s: %s", bug_id, target, usage_summary(res))
+    left = [f for f in conflicts if (worktree / f).is_file()
+            and CONFLICT_MARKER_RE.search((worktree / f).read_text(encoding="utf-8", errors="replace"))]
+    if left:
+        raise BackportError("после Claude в файлах остались маркеры конфликтов: " + ", ".join(left))
+    return res["result"].strip()
 
 
 def _commits(item: WorkItem, history: History) -> list:
