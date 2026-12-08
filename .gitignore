@@ -29,3 +29,10 @@ litellm.yaml
 
 # Локальные правила бэкпорта для Claude
 backport_rules.md
+
+# Локальные материалы: навыки Claude, выгрузка веб-справки
+skills/
+webhelp/
+
+# Локальный запуск прокси LiteLLM
+start_litellm.bat
