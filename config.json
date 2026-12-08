@@ -3,7 +3,7 @@
   "tags": {
     "Applied": {
       "repo": "D:\\Projects\\master\\RX",
-      "rule": ["D:\\Projects\\master\\RX\\src\\.cursor\\rules\\applied-rules.mdc", "backport_rules.md"],
+      "rule": ["D:\\Projects\\master\\RX\\.claude\\skills\\directum-rx-applied-code\\SKILL.md", "backport_rules.md"],
       "default_branch": "master",
       "backport_branches": ["26.3", "26.2"]
     },

@@ -25,6 +25,11 @@ WARNING_TAG = "AIWarning"
 ANALYSIS_COLUMN, READY_FOR_DEV_COLUMN = "Analysis", "ReadyForDev"
 READY_FOR_TESTING_COLUMN, CLOSED_COLUMN = "ReadyForTesting", "Closed"
 FINALIZING_COLUMN = "Finalizing"  # Куда возвращается закрытая карточка, если ее решение не подтверждено
+# Теги бэкпорта (backport.py): бэкпорт запускается при переносе в Finalizing, а карточку с ними нельзя закрыть.
+# Первый - основной, он указывается в комментариях.
+BACKPORT_TAG = "AIBackport"
+BACKPORT_TAGS = (BACKPORT_TAG, "Backport")
+NEEDS_BACKPORT_STATUS = "нужен бэкпорт"
 # Начало комментария карточки, в котором собраны итоги проверок: по строке "<столбец>: <итог>" на каждый столбец,
 # в котором карточка проверялась
 STATUS_HEADER = "[bugDan] результаты проверок:"
@@ -118,6 +123,10 @@ UNFINISHED_PR_COMMENT = """{person}, карточка перенесена в с
 {prs}<br>
 {moved}"""
 
+BACKPORT_REQUIRED_COMMENT = """{person}, баг пока нельзя закрыть: на карточке {tags}, значит, исправление \
+нужно перенести в ветки версий (бэкпорт). Бэкпорт запускается, когда карточку переносят в столбец {column}.<br>
+{moved}"""
+
 ABANDONED_PR_BLOCK = """Все связанные pull request отменены и не считаются исправлением:<br>
 {prs}<br>"""
 
@@ -206,7 +215,9 @@ def _run_check(check: Check, bug_id: int, url: str, column: str) -> None:
                      item.board_column or "-")
             return
         comment = find_workitem_comment(url, STATUS_HEADER)
-        if comment and is_passed(column_status(parse_statuses(comment[1]), column)):
+        # Тег бэкпорта могли поставить после успешной проверки закрытия: тогда карточку проверяем снова
+        recheck = column == CLOSED_COLUMN and backport_tags(item.tags)
+        if comment and is_passed(column_status(parse_statuses(comment[1]), column)) and not recheck:
             log.info("Карточка %s: проверка для столбца %s пропущена, она уже пройдена", bug_id, column)
             return
         history = load_history(item)
@@ -478,7 +489,30 @@ def _check_decision(item: WorkItem, url: str, history: History) -> str:
     return STATUS_PASSED if found else NO_DECISION_STATUS
 
 
+def backport_tags(tags) -> list[str]:
+    """Теги бэкпорта (BACKPORT_TAGS), которые стоят на карточке; теги не различают регистр."""
+    card_tags = {t.lower() for t in tags}
+    return [t for t in BACKPORT_TAGS if t.lower() in card_tags]
+
+
+def _check_backport(item: WorkItem, url: str, history: History) -> str | None:
+    """Если на карточке стоит тег бэкпорта, закрыть ее нельзя: она возвращается в Finalizing (тогда запустится
+    бэкпорт), а в нее добавляется комментарий. Возвращает итог для STATUS_HEADER или None, если тегов бэкпорта нет."""
+    tags = backport_tags(item.tags)
+    if not tags:
+        return None
+    moved = return_to_finalizing(item, url)
+    add_workitem_comment(url, BACKPORT_REQUIRED_COMMENT.format(
+        person=mention(url, addressee(history, CLOSED_COLUMN)),
+        tags=html.escape(f"стоит тег {tags[0]}" if len(tags) == 1 else "стоят теги " + " и ".join(tags)),
+        column=html.escape(FINALIZING_COLUMN), moved=html.escape(moved)))
+    log.warning("Карточка %s: закрыта с тегом %s, в карточку добавлен комментарий", item.id, ", ".join(tags))
+    return f"{NEEDS_BACKPORT_STATUS} (тег {', '.join(tags)})"
+
+
 def _check_closing(item: WorkItem, url: str, history: History) -> str:
+    if (status := _check_backport(item, url, history)) is not None:
+        return status
     evidence = check_solve_evidence(item, url, history, CLOSED_COLUMN)
     if not evidence.found:
         return NO_DECISION_STATUS
@@ -494,7 +528,9 @@ def _check_closing(item: WorkItem, url: str, history: History) -> str:
 
 
 def check_closing(bug_id: int, url: str) -> None:
-    """Карточка перенесена в Closed: проверка, что ее pull request завершены (отмененные не учитываются),
+    """Карточка перенесена в Closed: если на ней стоит тег бэкпорта (BACKPORT_TAGS), она возвращается в Finalizing,
+    где запустится бэкпорт, а в нее добавляется комментарий. Иначе - проверка, что ее pull request завершены
+    (отмененные не учитываются),
     а если их нет или все отменены - что баг исправлен
     коммитом или в карточке объяснено, почему баг не будет исправлен. Если pull request не завершены или нет
     ни pull request, ни коммита, ни объяснения, карточка возвращается в Finalizing, а в нее добавляется комментарий.

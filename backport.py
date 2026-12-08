@@ -1,9 +1,9 @@
-"""Бэкпорт исправления бага в ветки версий по тегу AIBackport (endpoint /check-work-item сервера).
+"""Бэкпорт исправления бага в ветки версий по тегу AIBackport или Backport (endpoint /check-work-item сервера).
 
-Когда карточку бага с тегом AIBackport переносят в столбец Finalizing (или ставят тег на карточку в Finalizing),
+Когда карточку бага с тегом AIBackport или Backport переносят в столбец Finalizing (или ставят тег на карточку в Finalizing),
 изменения связанного с ней pull request или коммита переносятся в каждую ветку из "backport_branches" репозитория
 в config.json: создается ветка <ветка исправления>-<ветка версии>, в нее коммитятся изменения, и создается
-pull request в ветку версии. После обработки тег AIBackport снимается, чтобы его можно было поставить снова.
+pull request в ветку версии. После обработки теги AIBackport и Backport снимаются, чтобы их можно было поставить снова.
 
 Если для репозитория заданы правила ("rule" в config.json), Claude по ним выбирает файлы, которые не нужно
 переносить (например, changelog), а конфликты, оставшиеся после git apply --3way, разрешает с учетом этих правил."""
@@ -19,14 +19,15 @@ from pathlib import Path
 
 import requests
 
-from board_checker import COMMIT_LINK_RE, FINALIZING_COLUMN, links_in_comments, mention, pull_requests
+# Теги бэкпорта (BACKPORT_TAG - основной, указывается в комментариях) после обработки снимаются
+from board_checker import (BACKPORT_TAG, BACKPORT_TAGS, COMMIT_LINK_RE, FINALIZING_COLUMN, backport_tags,
+                           links_in_comments, mention, pull_requests)
 import bug_fixer
 from bug_fixer import (COMMENTS_RULE, REPO_LOCK, ask_claude, branch_prefix, check_repo, git, pr_template,
                        remote_branches, usage_summary)
 from tfs import (History, WorkItem, add_workitem_comment, create_pull_request, get_commit,
                  linked_commits, load_history, load_workitem, mention_html, repository_id, set_workitem_tag)
 
-BACKPORT_TAG = "AIBackport"  # Тег карточки, по которому выполняется бэкпорт
 ERROR_LIMIT = 500  # Сколько символов текста ошибки по ветке попадает в комментарий карточки
 
 NO_REPO_COMMENT = """{person}, бэкпорт не выполнен: на карточке нет тега репозитория ({tags}).<br>
@@ -130,8 +131,8 @@ def _run(bug_id: int, url: str, repos: dict) -> None:
         if item.board_column.strip().lower() != FINALIZING_COLUMN.lower():
             log.info("Карточка %s: бэкпорт пропущен, карточка уже в столбце %s", bug_id, item.board_column or "-")
             return
-        if not any(t.lower() == BACKPORT_TAG.lower() for t in item.tags):
-            log.info("Карточка %s: бэкпорт пропущен, тег %s уже снят", bug_id, BACKPORT_TAG)
+        if not backport_tags(item.tags):
+            log.info("Карточка %s: бэкпорт пропущен, теги %s уже сняты", bug_id, ", ".join(BACKPORT_TAGS))
             return
         history = load_history(item)
         try:
@@ -139,7 +140,7 @@ def _run(bug_id: int, url: str, repos: dict) -> None:
         except Exception as e:
             log.exception("Карточка %s: ошибка бэкпорта", bug_id)
             _comment(url, ERROR_COMMENT.format(person=_person(url, history), error=_error_html(e)))
-        _remove_tag(bug_id, url)
+        _remove_tags(bug_id, url, backport_tags(item.tags))
     except Exception:
         log.exception("Карточка %s: ошибка бэкпорта", bug_id)
     finally:
@@ -208,7 +209,8 @@ def backport(item: WorkItem, url: str, history: History, repos: dict) -> None:
         kind=source.kind, url=html.escape(source.url),
         created="".join(f'- {html.escape(t)}: <a href="{html.escape(u)}">{html.escape(u)}</a><br>'
                         for t, u in created),
-        failed=("Не удалось создать pull request:<br>" if created else "")
+        # Заголовок списка ошибок нужен, только когда часть веток прошла успешно (иначе это уже сказано в начале)
+        failed=("Не удалось создать pull request:<br>" if created and failed else "")
         + "".join(f"- {html.escape(t)}: {_error_html(e)}<br>" for t, e in failed),
         skipped=("По правилам бэкпорта не переносились: " + html.escape(", ".join(skipped)) + "<br>"
                  if skipped else "")))
@@ -425,10 +427,11 @@ def _comment(url: str, text: str) -> None:
         log.error("Не удалось добавить комментарий в карточку %s: %s", url, e)
 
 
-def _remove_tag(bug_id: int, url: str) -> None:
-    """Снимает тег BACKPORT_TAG, чтобы бэкпорт можно было запустить снова. Ошибка только пишется в лог."""
-    try:
-        if set_workitem_tag(url, BACKPORT_TAG, present=False):
-            log.info("Карточка %s: тег %s снят", bug_id, BACKPORT_TAG)
-    except Exception as e:
-        log.warning("Карточка %s: не удалось снять тег %s: %s", bug_id, BACKPORT_TAG, e)
+def _remove_tags(bug_id: int, url: str, tags: list[str]) -> None:
+    """Снимает теги бэкпорта, чтобы бэкпорт можно было запустить снова. Ошибка только пишется в лог."""
+    for tag in tags:
+        try:
+            if set_workitem_tag(url, tag, present=False):
+                log.info("Карточка %s: тег %s снят", bug_id, tag)
+        except Exception as e:
+            log.warning("Карточка %s: не удалось снять тег %s: %s", bug_id, tag, e)

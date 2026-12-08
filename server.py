@@ -12,7 +12,7 @@ Endpoint /check-work-item принимает то же событие для и�
 в зависимости от столбца карточки (наличие информации о решении бага при переносе
 в Ready for testing, завершенность pull request или другое подтверждение решения при переносе в Closed) или исправление при переносе в TODO
 (board_checker).
-Если на карточке бага стоит тег AIBackport и ее переносят в столбец Finalizing (или ставят тег на карточку
+Если на карточке бага стоит тег AIBackport или Backport и ее переносят в столбец Finalizing (или ставят тег на карточку
 в Finalizing), изменения ее pull request или коммита переносятся в ветки версий из "backport_branches"
 репозитория в config.json (backport).
     python server.py [--config config.json]
@@ -26,7 +26,7 @@ from typing import NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import backport
-from backport import BACKPORT_TAG
+from backport import BACKPORT_TAGS
 import board_checker
 from board_checker import FINALIZING_COLUMN, WARNING_TAG, check_board_column
 import bug_fixer
@@ -264,7 +264,7 @@ class Repo(NamedTuple):
     rules: tuple[Path, ...]  # Файлы с правилами написания кода для Claude; пусто - без правил
     rule_text: str | None  # Текст правил, прочитанный при запуске сервера; None - без правил
     default_branch: str | None  # Базовая ветка, если в карточке и ее родителе ветка не найдена; None - не задана
-    backport_branches: tuple[str, ...] = ()  # Ветки версий для бэкпорта по тегу AIBackport
+    backport_branches: tuple[str, ...] = ()  # Ветки версий для бэкпорта по тегу AIBackport или Backport
 
 
 def read_repos(path: Path) -> dict[str, Repo]:
@@ -283,7 +283,7 @@ def read_repos(path: Path) -> dict[str, Repo]:
     for tag, item in tags.items():
         key = tag.strip().lower()
         if (not key or ";" in key
-                or key in {t.lower() for t in (TRIGGER_TAG, CHECK_TAG, WARNING_TAG, BACKPORT_TAG) if t}
+                or key in {t.lower() for t in (TRIGGER_TAG, CHECK_TAG, WARNING_TAG, *BACKPORT_TAGS) if t}
                 or key in repos):
             raise SystemExit(f"В {path} недопустимый или повторяющийся тег {tag!r}")
         if not isinstance(item, dict):
@@ -476,7 +476,7 @@ class HookHandler(BaseHTTPRequestHandler):
 
     def check_work_item(self, event: dict):
         """Событие service hook TFS о переносе карточки по доске: проверка бага или исправление (board_checker),
-        а для карточки с тегом AIBackport в столбце Finalizing - бэкпорт (backport)."""
+        а для карточки с тегом AIBackport или Backport в столбце Finalizing - бэкпорт (backport)."""
         backport_id = self.queue_backport(event)
         bug_id, detail, column, card_tags = select_column_move(event)
         if bug_id is None:
@@ -502,10 +502,14 @@ class HookHandler(BaseHTTPRequestHandler):
         self.reply(200, {"status": "processed", "bug": bug_id, "column": column, "backport": backport_id is not None})
 
     def queue_backport(self, event: dict) -> int | None:
-        """Ставит в очередь бэкпорт, если карточку с тегом AIBackport перенесли в Finalizing или поставили тег
-        на карточку в Finalizing; возвращает номер карточки или None, если бэкпорт не нужен."""
-        bug_id, detail, column, _ = select_column_move(event, BACKPORT_TAG)
-        if bug_id is None or column.strip().lower() != FINALIZING_COLUMN.lower():
+        """Ставит в очередь бэкпорт, если карточку с тегом AIBackport или Backport перенесли в Finalizing или
+        поставили один из этих тегов на карточку в Finalizing; возвращает номер карточки или None, если бэкпорт
+        не нужен."""
+        for tag in BACKPORT_TAGS:
+            bug_id, detail, column, _ = select_column_move(event, tag)
+            if bug_id is not None and column.strip().lower() == FINALIZING_COLUMN.lower():
+                break
+        else:
             return None
         if backport.submit(bug_id, detail, self.server.runner.repos):
             log.info("Карточка %s: бэкпорт поставлен в очередь", bug_id)
