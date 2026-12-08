@@ -13,5 +13,11 @@
     "DSA" : {
       "repo" : "D:\\Projects\\master\\SmartAgents"
     }
+  },
+  "columns": {
+    "ReadyForDev": "check_bug_description",
+    "ReadyForTesting": "check_ready_for_testing",
+    "Closed": "check_closing",
+    "Finalizing": "backport"
   }
 }

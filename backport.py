@@ -1,6 +1,7 @@
 """Бэкпорт исправления бага в ветки версий по тегу AIBackport или Backport (endpoint /check-work-item сервера).
 
-Когда карточку бага с тегом AIBackport или Backport переносят в столбец Finalizing (или ставят тег на карточку в Finalizing),
+Когда карточку бага с тегом AIBackport или Backport переносят в столбец с действием backport в секции "columns"
+config.json (или ставят тег на карточку в таком столбце),
 изменения связанного с ней pull request или коммита переносятся в каждую ветку из "backport_branches" репозитория
 в config.json: создается ветка <ветка исправления>-<ветка версии>, в нее коммитятся изменения, и создается
 pull request в ветку версии. После обработки теги AIBackport и Backport снимаются, чтобы их можно было поставить снова.
@@ -20,8 +21,8 @@ from pathlib import Path
 import requests
 
 # Теги бэкпорта (BACKPORT_TAG - основной, указывается в комментариях) после обработки снимаются
-from board_checker import (BACKPORT_TAG, BACKPORT_TAGS, COMMIT_LINK_RE, FINALIZING_COLUMN, backport_tags,
-                           links_in_comments, mention, pull_requests)
+from board_checker import (BACKPORT_TAG, BACKPORT_TAGS, COMMIT_LINK_RE, backport_tags, links_in_comments, mention,
+                           pull_requests)
 import bug_fixer
 from bug_fixer import (COMMENTS_RULE, REPO_LOCK, ask_claude, branch_prefix, check_repo, git, pr_template,
                        remote_branches, usage_summary)
@@ -112,23 +113,23 @@ class BackportError(Exception):
     """Бэкпорт в ветку версии не выполнен; текст - для комментария карточки."""
 
 
-def submit(bug_id: int, url: str, repos: dict) -> bool:
-    """Ставит бэкпорт карточки в очередь. repos - репозитории по тегам (server.Repo: path, backport_branches).
-    False, если бэкпорт этой карточки уже ждет запуска или идет (повтор события)."""
+def submit(bug_id: int, url: str, column: str, repos: dict) -> bool:
+    """Ставит бэкпорт карточки, перенесенной в столбец column, в очередь. repos - репозитории по тегам
+    (server.Repo: path, backport_branches). False, если бэкпорт этой карточки уже ждет запуска или идет (повтор события)."""
     with _pending_lock:
         if bug_id in _pending:
             return False
         _pending.add(bug_id)
-    _executor.submit(_run, bug_id, url, repos)
+    _executor.submit(_run, bug_id, url, column, repos)
     return True
 
 
-def _run(bug_id: int, url: str, repos: dict) -> None:
-    """Загружает карточку и выполняет бэкпорт, если она еще в Finalizing и на ней стоит тег. После обработки
+def _run(bug_id: int, url: str, column: str, repos: dict) -> None:
+    """Загружает карточку и выполняет бэкпорт, если она еще в столбце column и на ней стоит тег. После обработки
     (успешной или нет) снимает тег; при неожиданной ошибке добавляет в карточку комментарий."""
     try:
         item = load_workitem(url, with_comments=False)
-        if item.board_column.strip().lower() != FINALIZING_COLUMN.lower():
+        if item.board_column.strip().lower() != column.strip().lower():
             log.info("Карточка %s: бэкпорт пропущен, карточка уже в столбце %s", bug_id, item.board_column or "-")
             return
         if not backport_tags(item.tags):
@@ -136,10 +137,10 @@ def _run(bug_id: int, url: str, repos: dict) -> None:
             return
         history = load_history(item)
         try:
-            backport(item, url, history, repos)
+            backport(item, url, history, column, repos)
         except Exception as e:
             log.exception("Карточка %s: ошибка бэкпорта", bug_id)
-            _comment(url, ERROR_COMMENT.format(person=_person(url, history), error=_error_html(e)))
+            _comment(url, ERROR_COMMENT.format(person=_person(url, history, column), error=_error_html(e)))
         _remove_tags(bug_id, url, backport_tags(item.tags))
     except Exception:
         log.exception("Карточка %s: ошибка бэкпорта", bug_id)
@@ -148,10 +149,10 @@ def _run(bug_id: int, url: str, repos: dict) -> None:
             _pending.discard(bug_id)
 
 
-def backport(item: WorkItem, url: str, history: History, repos: dict) -> None:
+def backport(item: WorkItem, url: str, history: History, column: str, repos: dict) -> None:
     """Бэкпорт изменений элемента разработки карточки в ветки версий ее репозитория. Если ветки бэкпорта
     не заданы или элемент разработки не найден (или их несколько), в карточку добавляется комментарий об этом."""
-    person = _person(url, history)
+    person = _person(url, history, column)
     card_tags = {t.lower() for t in item.tags}
     card_repos = {tag: repo for tag, repo in repos.items() if tag in card_tags}
     if not card_repos:
@@ -408,9 +409,9 @@ def _ensure_commits(repo: Path, remote: str, source: Source) -> None:
         raise BackportError("не удалось получить с сервера коммиты " + ", ".join(c[:10] for c in left))
 
 
-def _person(url: str, history: History) -> str:
-    """Упоминание того, кто перенес карточку в Finalizing (если его нет - последнего ответственного)."""
-    return mention(url, history.moved_by(FINALIZING_COLUMN) or history.last_assigned_to)
+def _person(url: str, history: History, column: str) -> str:
+    """Упоминание того, кто перенес карточку в столбец column (если его нет - последнего ответственного)."""
+    return mention(url, history.moved_by(column) or history.last_assigned_to)
 
 
 def _error_html(e: Exception) -> str:

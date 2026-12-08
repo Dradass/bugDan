@@ -1,5 +1,6 @@
 """Проверки бага при переносе его карточки по столбцам доски (endpoint /check-work-item сервера).
-Срабатывают только для карточек с тегом AICheck; что проверять, зависит от столбца, в который перенесли карточку."""
+Срабатывают только для карточек с тегом AICheck (если задан CHECK_TAG); какие проверки выполняются в каком столбце,
+задается в секции "columns" config.json (имена проверок - ключи CHECKS)."""
 import html
 import logging
 import re
@@ -7,12 +8,12 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import requests
 
 import bug_fixer
-from bug_fixer import TODO_COLUMN, ask_claude, usage_summary
+from bug_fixer import ask_claude, usage_summary
 from tfs import (COMMENT_PREFIX, History, PullRequest, WorkItem, add_workitem_comment, create_workitem_comment,
                  find_workitem_comment, get_pull_request, html_to_text, linked_commits, linked_pull_requests,
                  load_history, load_workitem, mention_html, move_to_board_column, set_workitem_tag,
@@ -22,10 +23,10 @@ from tfs import (COMMENT_PREFIX, History, PullRequest, WorkItem, add_workitem_co
 CHECK_TAG = None
 # Тег карточки, в которой нет информации о решении бага; по нему правило стиля доски красит карточку в коралловый
 WARNING_TAG = "AIWarning"
-ANALYSIS_COLUMN, READY_FOR_DEV_COLUMN = "Analysis", "ReadyForDev"
-READY_FOR_TESTING_COLUMN, CLOSED_COLUMN = "ReadyForTesting", "Closed"
-FINALIZING_COLUMN = "Finalizing"  # Куда возвращается закрытая карточка, если ее решение не подтверждено
-# Теги бэкпорта (backport.py): бэкпорт запускается при переносе в Finalizing, а карточку с ними нельзя закрыть.
+# Куда проверка закрытия (check_closing) возвращает карточку, если закрыть ее нельзя
+FINALIZING_COLUMN = "Finalizing"
+# Теги бэкпорта (backport.py): бэкпорт запускается при переносе в столбец с действием backport, а карточку с ними
+# нельзя закрыть.
 # Первый - основной, он указывается в комментариях.
 BACKPORT_TAG = "AIBackport"
 BACKPORT_TAGS = (BACKPORT_TAG, "Backport")
@@ -136,32 +137,36 @@ log = logging.getLogger("bugdan")
 
 # Проверки обращаются к TFS и Claude, поэтому идут в фоне по одной, а сервер сразу отвечает TFS.
 _checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="board-check")
-# Проверка карточки: check(item, url, history) возвращает итог для комментария STATUS_HEADER
-Check = Callable[[WorkItem, str, History], str]
-# Проверки, которые ждут запуска: номер карточки -> (проверка, ссылка, столбец). У карточки ждет не больше одной
-# проверки: если карточку быстро двигают по доске, ждущая проверка заменяется проверкой для последнего переноса.
-_pending: dict[int, tuple[Check, str, str]] = {}
+# Проверка карточки: check(item, url, history, column) возвращает итог для комментария STATUS_HEADER;
+# column - столбец, в который перенесли карточку
+Check = Callable[[WorkItem, str, History, str], str]
+# Проверки, которые ждут запуска: номер карточки -> (имена проверок из CHECKS, ссылка, столбец). У карточки ждут
+# проверки только одного переноса: если карточку быстро двигают по доске, ждущие проверки заменяются проверками
+# для последнего переноса.
+_pending: dict[int, tuple[tuple[str, ...], str, str]] = {}
 _pending_lock = threading.Lock()
 
 
-def _submit_check(check: Check, bug_id: int, url: str, column: str, name: str) -> None:
-    """Ставит проверку check карточки, перенесенной в столбец column, в очередь; name - что проверяется, для лога.
-    Если проверка этой карточки уже ждет запуска, она заменяется новой."""
+def submit_checks(bug_id: int, url: str, column: str, names: Sequence[str]) -> None:
+    """Ставит в очередь проверки names (ключи CHECKS) карточки, перенесенной в столбец column; они выполнятся
+    по порядку. Если проверки этой карточки уже ждут запуска, они заменяются новыми."""
     with _pending_lock:
         replaced = bug_id in _pending
-        _pending[bug_id] = (check, url, column)
+        _pending[bug_id] = (tuple(names), url, column)
+    what = ", ".join(names)
     if replaced:
-        log.info("Карточка %s: %s заменила ждущую в очереди проверку этой карточки", bug_id, name)
+        log.info("Карточка %s: проверки %s (столбец %s) заменили ждущие в очереди проверки этой карточки",
+                 bug_id, what, column)
         return
-    log.info("Карточка %s: %s поставлена в очередь", bug_id, name)
+    log.info("Карточка %s: проверки %s (столбец %s) поставлены в очередь", bug_id, what, column)
     _checks.submit(_run_pending, bug_id)
 
 
 def _run_pending(bug_id: int) -> None:
-    """Выполняет последнюю поставленную в очередь проверку карточки."""
+    """Выполняет последние поставленные в очередь проверки карточки."""
     with _pending_lock:
-        check, url, column = _pending.pop(bug_id)
-    _run_check(check, bug_id, url, column)
+        names, url, column = _pending.pop(bug_id)
+    _run_check(names, bug_id, url, column)
 
 
 def parse_statuses(comment_html: str) -> dict[str, str]:
@@ -204,36 +209,33 @@ def record_status(item: WorkItem, url: str, column: str, result: str) -> None:
         log.error("Карточка %s: не удалось записать итог проверки в комментарий: %s", item.id, e)
 
 
-def _run_check(check: Check, bug_id: int, url: str, column: str) -> None:
-    """Загружает карточку и ее историю и выполняет для них проверку check(item, url, history), итог которой
-    записывается в комментарий STATUS_HEADER. Проверка пропускается, если карточку уже унесли из столбца column,
-    в который ее перенесли, или если проверка в этом столбце уже пройдена (по комментарию STATUS_HEADER)."""
+def _run_check(names: Sequence[str], bug_id: int, url: str, column: str) -> None:
+    """Загружает карточку и ее историю и выполняет для них по порядку проверки names (ключи CHECKS). Их общий итог
+    записывается в комментарий STATUS_HEADER: ОК, если пройдены все, иначе итоги непройденных через "; ".
+    Проверки пропускаются, если карточку уже унесли из столбца column, в который ее перенесли, или если проверка
+    в этом столбце уже пройдена (по комментарию STATUS_HEADER)."""
     try:
         item = load_workitem(url, with_comments=False)
-        if item.board_column.strip().lower() != column.lower():
-            log.info("Карточка %s: проверка для столбца %s пропущена, карточка уже в столбце %s", bug_id, column,
+        if item.board_column.strip().lower() != column.strip().lower():
+            log.info("Карточка %s: проверки для столбца %s пропущены, карточка уже в столбце %s", bug_id, column,
                      item.board_column or "-")
             return
         comment = find_workitem_comment(url, STATUS_HEADER)
         # Тег бэкпорта могли поставить после успешной проверки закрытия: тогда карточку проверяем снова
-        recheck = column == CLOSED_COLUMN and backport_tags(item.tags)
+        recheck = "check_closing" in names and backport_tags(item.tags)
         if comment and is_passed(column_status(parse_statuses(comment[1]), column)) and not recheck:
-            log.info("Карточка %s: проверка для столбца %s пропущена, она уже пройдена", bug_id, column)
+            log.info("Карточка %s: проверки для столбца %s пропущены, они уже пройдены", bug_id, column)
             return
         history = load_history(item)
         # Комментарий с итогами не должен попадать в оценку Claude и в поиск ссылок
         history.comments = [(author, text) for author, text in history.comments
                             if not html_to_text(text).startswith(STATUS_HEADER)]
-        record_status(item, url, column, check(item, url, history))
+        results = [CHECKS[name](item, url, history, column) for name in names]
+        record_status(item, url, column, "; ".join(r for r in results if not is_passed(r)) or STATUS_PASSED)
     except SystemExit as e:  # ask_claude сообщает об ошибке через sys.exit("текст")
         log.error("Карточка %s: ошибка проверки: %s", bug_id, e.code)
     except Exception:
         log.exception("Карточка %s: ошибка проверки", bug_id)
-
-
-def check_description(bug_id: int, url: str) -> None:
-    """Карточка перенесена в Analysis: проверка описания бага."""
-    log.info("Карточка %s: Check bug description", bug_id)
 
 
 def referenced_items(item: WorkItem) -> list[tuple[str, WorkItem]]:
@@ -266,14 +268,14 @@ def description_problems(item: WorkItem, references: list[tuple[str, WorkItem]])
     return problems or [verdict.strip() or "описание бага непонятно"]
 
 
-def check_bug_description(item: WorkItem, url: str, history: History) -> str:
-    """Проверяет, что баг можно воспроизвести по описанию (с учетом карточек, на которые оно ссылается).
-    Если нет - добавляет в карточку комментарий с упоминанием последнего, кто правил описание бага,
+def check_bug_description(item: WorkItem, url: str, history: History, column: str) -> str:
+    """Проверяет, что баг можно воспроизвести по описанию (с учетом карточек, на которые оно ссылается; оценивает
+    Claude). Если нет - добавляет в карточку комментарий с упоминанием последнего, кто правил описание бага,
     и тег WARNING_TAG, если да - снимает этот тег. Возвращает итог для комментария STATUS_HEADER."""
     if problems := description_problems(item, referenced_items(item)):
         person = history.description_editor or history.last_assigned_to
         add_workitem_comment(url, UNCLEAR_DESCRIPTION_COMMENT.format(
-            person=mention(url, person), column=html.escape(READY_FOR_DEV_COLUMN),
+            person=mention(url, person), column=html.escape(column),
             problems="<br>".join(f"- {html.escape(p)}" for p in problems)))
         log.warning("Карточка %s: баг не воспроизвести по описанию (%s), в карточку добавлен комментарий", item.id,
                     "; ".join(problems))
@@ -282,12 +284,6 @@ def check_bug_description(item: WorkItem, url: str, history: History) -> str:
     log.info("Карточка %s: описание бага в порядке", item.id)
     mark_warning(item, url, False)
     return STATUS_PASSED
-
-
-def check_ready_for_dev(bug_id: int, url: str) -> None:
-    """Карточка перенесена в ReadyForDev: проверка, что по описанию бага его можно воспроизвести (оценивает Claude).
-    Если нет, в карточку добавляется комментарий. Проверка идет в фоне."""
-    _submit_check(check_bug_description, bug_id, url, READY_FOR_DEV_COLUMN, "проверка описания бага")
 
 
 def links_in_comments(comments: list[tuple[dict, str]], pattern: re.Pattern) -> list[str]:
@@ -353,11 +349,11 @@ def mention(url: str, person: dict | None) -> str:
     return mention_html(url, person) if person else "Ответственный не указан"
 
 
-def addressee(history: History, column: str) -> dict | None:
-    """Кому адресован комментарий о проблеме при переносе в столбец column: при переносе в Closed - тому,
-    кто перенес карточку (если его не найти - последнему ответственному), иначе - последнему ответственному."""
-    if column == CLOSED_COLUMN:
-        return history.moved_by(CLOSED_COLUMN) or history.last_assigned_to
+def addressee(history: History, column: str, closing: bool = False) -> dict | None:
+    """Кому адресован комментарий о проблеме: при проверке закрытия (closing) - тому, кто перенес карточку
+    в столбец column (если его не найти - последнему ответственному), иначе - последнему ответственному."""
+    if closing:
+        return history.moved_by(column) or history.last_assigned_to
     return history.last_assigned_to
 
 
@@ -380,24 +376,25 @@ def pr_list_html(prs: list[PullRequest]) -> str:
                        f"{html.escape(PR_STATUSES.get(pr.status, pr.status or '?'))}" for pr in prs)
 
 
-def unfinished_pr_comment(url: str, person: dict | None, prs: list[PullRequest], moved: str) -> str:
-    """HTML комментария о незавершенных pull request с упоминанием person."""
-    return UNFINISHED_PR_COMMENT.format(person=mention(url, person), column=html.escape(CLOSED_COLUMN),
+def unfinished_pr_comment(url: str, person: dict | None, prs: list[PullRequest], moved: str, column: str) -> str:
+    """HTML комментария о незавершенных pull request карточки, перенесенной в столбец column, с упоминанием person."""
+    return UNFINISHED_PR_COMMENT.format(person=mention(url, person), column=html.escape(column),
                                         prs=pr_list_html(prs), moved=html.escape(moved))
 
 
 def missing_decision_comment(url: str, person: dict | None, column: str, missing: str,
-                             abandoned: list[PullRequest], moved: str = "") -> str:
+                             abandoned: list[PullRequest], moved: str = "", closing: bool = False) -> str:
     """HTML комментария о том, что в карточке нет информации о решении бага, с упоминанием person.
-    abandoned - отмененные pull request карточки (у нее нет других), moved - итог возврата карточки из Closed."""
+    abandoned - отмененные pull request карточки (у нее нет других), moved - итог возврата карточки в Finalizing,
+    closing - проверка закрытия (тогда в конце подсказка, как отключить проверку)."""
     check_tag = globals().get("CHECK_TAG")
     return MISSING_DECISION_COMMENT.format(
         person=mention(url, person), column=html.escape(column), explanation=html.escape(missing),
         abandoned=ABANDONED_PR_BLOCK.format(prs=pr_list_html(abandoned)) if abandoned else "",
         moved=f"<br>{html.escape(moved)}" if moved else "",
-        override=CLOSED_OVERRIDE_HINT.format(column=html.escape(CLOSED_COLUMN), tag=html.escape(check_tag or ""),
+        override=CLOSED_OVERRIDE_HINT.format(column=html.escape(column), tag=html.escape(check_tag or ""),
                                              warning=html.escape(WARNING_TAG))
-        if column == CLOSED_COLUMN and check_tag else "")
+        if closing and check_tag else "")
 
 
 @dataclass
@@ -445,29 +442,30 @@ def mark_warning(item: WorkItem, url: str, present: bool) -> None:
         log.error("Карточка %s: %s", item.id, e)
 
 
-def return_to_finalizing(item: WorkItem, url: str) -> str:
-    """Возвращает карточку из Closed в Finalizing; итог для комментария карточки.
+def return_to_finalizing(item: WorkItem, url: str, column: str) -> str:
+    """Возвращает карточку из столбца column в Finalizing; итог для комментария карточки.
     Ошибка переноса пишется в лог и проверку не прерывает."""
     try:
-        log.info("Карточка %s: %s", item.id, move_to_board_column(url, FINALIZING_COLUMN, only_from=CLOSED_COLUMN))
+        log.info("Карточка %s: %s", item.id, move_to_board_column(url, FINALIZING_COLUMN, only_from=column))
         return f"Карточка возвращена в столбец {FINALIZING_COLUMN}."
     except Exception as e:
         log.error("Карточка %s: не удалось перенести в столбец %s: %s", item.id, FINALIZING_COLUMN, e)
         return f"Карточку не удалось вернуть в столбец {FINALIZING_COLUMN}."
 
 
-def check_solve_evidence(item: WorkItem, url: str, history: History, column: str) -> SolveEvidence:
+def check_solve_evidence(item: WorkItem, url: str, history: History, column: str,
+                         closing: bool = False) -> SolveEvidence:
     """Проверяет, что решение бага подтверждено (get_solve_evidence); если нет - добавляет в карточку комментарий
-    о том, чего не хватает, и тег WARNING_TAG (а карточку из Closed возвращает в Finalizing),
-    если подтверждено - снимает этот тег."""
+    о том, чего не хватает, и тег WARNING_TAG (а при проверке закрытия - closing - возвращает карточку
+    в Finalizing), если подтверждено - снимает этот тег."""
     evidence = get_solve_evidence(item, history, column)
     if evidence.found:
         log.info("Карточка %s: решение бага подтверждено - %s", item.id, evidence)
         mark_warning(item, url, False)
         return evidence
-    moved = return_to_finalizing(item, url) if column == CLOSED_COLUMN else ""
-    add_workitem_comment(url, missing_decision_comment(url, addressee(history, column), column, evidence.missing,
-                                                       evidence.abandoned, moved))
+    moved = return_to_finalizing(item, url, column) if closing else ""
+    add_workitem_comment(url, missing_decision_comment(url, addressee(history, column, closing), column,
+                                                       evidence.missing, evidence.abandoned, moved, closing))
     log.warning("Карточка %s: нет информации о решении бага (%s%s), в карточку добавлен комментарий", item.id,
                 evidence.missing,
                 f"; отменены pull request: {', '.join(pr.url for pr in evidence.abandoned)}" if evidence.abandoned
@@ -476,16 +474,11 @@ def check_solve_evidence(item: WorkItem, url: str, history: History, column: str
     return evidence
 
 
-def check_decision(bug_id: int, url: str) -> None:
-    """Карточка перенесена в Ready for testing: проверка, что в ней есть информация о решении бага - pull request
-    (не отмененный) или коммит, связанные в секции Development или по ссылке из комментария, либо объяснение
-    в комментарии или тексте бага, почему баг не будет исправлен. Если ее нет, в карточку добавляется комментарий.
-    Проверка идет в фоне."""
-    _submit_check(_check_decision, bug_id, url, READY_FOR_TESTING_COLUMN, "проверка решения бага")
-
-
-def _check_decision(item: WorkItem, url: str, history: History) -> str:
-    found = check_solve_evidence(item, url, history, READY_FOR_TESTING_COLUMN).found
+def check_ready_for_testing(item: WorkItem, url: str, history: History, column: str) -> str:
+    """Проверяет, что в карточке есть информация о решении бага - pull request (не отмененный) или коммит,
+    связанные в секции Development или по ссылке из комментария, либо объяснение в комментарии или тексте бага,
+    почему баг не будет исправлен. Если ее нет, в карточку добавляется комментарий."""
+    found = check_solve_evidence(item, url, history, column).found
     return STATUS_PASSED if found else NO_DECISION_STATUS
 
 
@@ -495,62 +488,49 @@ def backport_tags(tags) -> list[str]:
     return [t for t in BACKPORT_TAGS if t.lower() in card_tags]
 
 
-def _check_backport(item: WorkItem, url: str, history: History) -> str | None:
-    """Если на карточке стоит тег бэкпорта, закрыть ее нельзя: она возвращается в Finalizing (тогда запустится
-    бэкпорт), а в нее добавляется комментарий. Возвращает итог для STATUS_HEADER или None, если тегов бэкпорта нет."""
+def _check_backport(item: WorkItem, url: str, history: History, column: str) -> str | None:
+    """Если на карточке стоит тег бэкпорта, закрыть ее нельзя: она возвращается из столбца column в Finalizing
+    (тогда запустится бэкпорт), а в нее добавляется комментарий. Возвращает итог для STATUS_HEADER или None,
+    если тегов бэкпорта нет."""
     tags = backport_tags(item.tags)
     if not tags:
         return None
-    moved = return_to_finalizing(item, url)
+    moved = return_to_finalizing(item, url, column)
     add_workitem_comment(url, BACKPORT_REQUIRED_COMMENT.format(
-        person=mention(url, addressee(history, CLOSED_COLUMN)),
+        person=mention(url, addressee(history, column, closing=True)),
         tags=html.escape(f"стоит тег {tags[0]}" if len(tags) == 1 else "стоят теги " + " и ".join(tags)),
         column=html.escape(FINALIZING_COLUMN), moved=html.escape(moved)))
     log.warning("Карточка %s: закрыта с тегом %s, в карточку добавлен комментарий", item.id, ", ".join(tags))
     return f"{NEEDS_BACKPORT_STATUS} (тег {', '.join(tags)})"
 
 
-def _check_closing(item: WorkItem, url: str, history: History) -> str:
-    if (status := _check_backport(item, url, history)) is not None:
+def check_closing(item: WorkItem, url: str, history: History, column: str) -> str:
+    """Проверка закрытия бага: если на карточке стоит тег бэкпорта (BACKPORT_TAGS), она возвращается в Finalizing,
+    где запустится бэкпорт, а в нее добавляется комментарий. Иначе - проверка, что ее pull request завершены
+    (отмененные не учитываются), а если их нет или все отменены - что баг исправлен коммитом или в карточке
+    объяснено, почему баг не будет исправлен. Если pull request не завершены или нет ни pull request, ни коммита,
+    ни объяснения, карточка возвращается в Finalizing, а в нее добавляется комментарий."""
+    if (status := _check_backport(item, url, history, column)) is not None:
         return status
-    evidence = check_solve_evidence(item, url, history, CLOSED_COLUMN)
+    evidence = check_solve_evidence(item, url, history, column, closing=True)
     if not evidence.found:
         return NO_DECISION_STATUS
     unfinished = [pr for pr in evidence.pull_requests if pr.status != "completed"]
     if not unfinished:
         return STATUS_PASSED
-    moved = return_to_finalizing(item, url)
-    add_workitem_comment(url, unfinished_pr_comment(url, addressee(history, CLOSED_COLUMN), unfinished, moved))
+    moved = return_to_finalizing(item, url, column)
+    add_workitem_comment(url, unfinished_pr_comment(url, addressee(history, column, closing=True), unfinished, moved,
+                                                    column))
     log.warning("Карточка %s: pull request не завершены (%s), в карточку добавлен комментарий", item.id,
                 ", ".join(f"{pr.url} ({pr.status})" for pr in unfinished))
     return "не завершены pull request: " + ", ".join(
         f"{pr.url} ({PR_STATUSES.get(pr.status, pr.status or '?')})" for pr in unfinished)
 
 
-def check_closing(bug_id: int, url: str) -> None:
-    """Карточка перенесена в Closed: если на ней стоит тег бэкпорта (BACKPORT_TAGS), она возвращается в Finalizing,
-    где запустится бэкпорт, а в нее добавляется комментарий. Иначе - проверка, что ее pull request завершены
-    (отмененные не учитываются),
-    а если их нет или все отменены - что баг исправлен
-    коммитом или в карточке объяснено, почему баг не будет исправлен. Если pull request не завершены или нет
-    ни pull request, ни коммита, ни объяснения, карточка возвращается в Finalizing, а в нее добавляется комментарий.
-    Проверка идет в фоне."""
-    _submit_check(_check_closing, bug_id, url, CLOSED_COLUMN, "проверка закрытия бага")
-
-
-def check_board_column(bug_id: int, url: str, column: str, fix: Callable[[int, str], None]) -> bool:
-    """Выполняет действие для столбца column, в который перенесли карточку: проверку бага, а для TODO -
-    исправление (fix(bug_id, url) ставит его в очередь). False, если для этого столбца действия нет."""
-    actions = {
-        ANALYSIS_COLUMN: check_description,
-        READY_FOR_DEV_COLUMN: check_ready_for_dev,
-        READY_FOR_TESTING_COLUMN: check_decision,
-        CLOSED_COLUMN: check_closing,
-        # Автоматическое исправление при переносе в TODO временно отключено: столбец не обрабатывается.
-        # TODO_COLUMN: fix,
-    }
-    action = next((a for name, a in actions.items() if name.lower() == column.strip().lower()), None)
-    if action is None:
-        return False
-    action(bug_id, url)
-    return True
+# Проверки, которые можно назначить столбцам доски в секции "columns" config.json: имя -> проверка (Check).
+# Проверки идут в фоне, по одной за раз.
+CHECKS: dict[str, Check] = {
+    "check_bug_description": check_bug_description,
+    "check_ready_for_testing": check_ready_for_testing,
+    "check_closing": check_closing,
+}

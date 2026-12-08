@@ -8,13 +8,11 @@
 
 Endpoint /check-work-item принимает то же событие для измененного поля Board Column или Tags: для карточек бага
 (с тегом AICheck, если задан board_checker.CHECK_TAG), перенесенных в другой столбец или на которые только что поставили AICheck,
-выполняет проверку бага
-в зависимости от столбца карточки (наличие информации о решении бага при переносе
-в Ready for testing, завершенность pull request или другое подтверждение решения при переносе в Closed) или исправление при переносе в TODO
-(board_checker).
-Если на карточке бага стоит тег AIBackport или Backport и ее переносят в столбец Finalizing (или ставят тег на карточку
-в Finalizing), изменения ее pull request или коммита переносятся в ветки версий из "backport_branches"
-репозитория в config.json (backport).
+выполняет действия столбца карточки из секции "columns" config.json: {"<столбец>": "<действие>" или ["<действие>", ...]}.
+Действия - проверки бага (board_checker.CHECKS: check_bug_description, check_ready_for_testing, check_closing),
+исправление (fix) и бэкпорт (backport): если на карточке бага стоит тег AIBackport или Backport и ее переносят
+в столбец с действием backport (или ставят тег на карточку в таком столбце), изменения ее pull request или коммита
+переносятся в ветки версий из "backport_branches" репозитория в config.json.
     python server.py [--config config.json]
 """
 import argparse, base64, hmac, html, json, logging, os, queue, re, threading, traceback
@@ -28,7 +26,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 import backport
 from backport import BACKPORT_TAGS
 import board_checker
-from board_checker import FINALIZING_COLUMN, WARNING_TAG, check_board_column
+from board_checker import WARNING_TAG
 import bug_fixer
 from bug_fixer import FIX_TAG, REPO_LOCK, CardComment, FixSkipped, claude_version, find_claude, fix_bug, use_models
 from tfs import allow_hosts, host_allowed, set_workitem_tag
@@ -49,6 +47,9 @@ TIME_FORMAT = "%Y-%m-%d %H:%M:%S"  # Дата и время в начале ка
 MAX_ATTACHMENT_BODY_SIZE = 5 * 1024 * 1024
 GUID_RE = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 DUPLICATE_PARAM ="allow-duplicate"  # ?allow-duplicate=1 в URL: создать новую ветку, даже если ветка бага уже есть
+# Действия для столбцов доски в секции "columns" конфига, кроме проверок board_checker.CHECKS:
+# бэкпорт (backport.py) и исправление в репозиториях тегов карточки
+BACKPORT_ACTION, FIX_ACTION = "backport", "fix"
 
 log = logging.getLogger("bugdan")
 
@@ -312,6 +313,39 @@ def read_repos(path: Path) -> dict[str, Repo]:
     return repos
 
 
+def read_columns(path: Path) -> dict[str, tuple[str, ...]]:
+    """Действия по столбцам доски из секции "columns" конфига: {"<столбец>": "<действие>" или ["<действие>", ...]}.
+    Действия - проверки board_checker.CHECKS, BACKPORT_ACTION и FIX_ACTION; повторы убираются. Имена столбцов
+    не различают регистр. Если секции нет, при переносе карточек по доске ничего не выполняется."""
+    try:
+        columns = json.loads(path.read_text(encoding="utf-8-sig")).get("columns") or {}
+    except (OSError, ValueError, AttributeError) as e:
+        raise SystemExit(f"Не удалось прочитать columns из {path}: {e!r}")
+    if not isinstance(columns, dict):
+        raise SystemExit(f'В {path} секция "columns" должна быть словарем {{"<столбец>": "<действие>"}}')
+    known = [*board_checker.CHECKS, BACKPORT_ACTION, FIX_ACTION]
+    result = {}
+    for column, actions in columns.items():
+        name = column.strip()
+        if not name or name.lower() in {c.lower() for c in result}:
+            raise SystemExit(f'В {path} в "columns" пустой или повторяющийся столбец {column!r}')
+        if isinstance(actions, str):
+            actions = [actions]
+        if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
+            raise SystemExit(f'В {path} для столбца {column!r} в "columns" должно быть действие или список действий')
+        actions = tuple(dict.fromkeys(a.strip() for a in actions))
+        if unknown := [a for a in actions if a not in known]:
+            raise SystemExit(f'В {path} для столбца {column!r} неизвестные действия: {", ".join(map(repr, unknown))}; '
+                             f'допустимы: {", ".join(known)}')
+        result[name] = actions
+    return result
+
+
+def column_actions(columns: dict[str, tuple[str, ...]], column: str) -> tuple[str, ...]:
+    """Действия столбца column (без учета регистра); пусто, если для него действий нет."""
+    return next((a for name, a in columns.items() if name.lower() == column.strip().lower()), ())
+
+
 START_COMMENT = "Исправление запущено по тегу AIFix (репозиторий {tag})."  # Комментарий о начале работы
 ERROR_COMMENT_LIMIT = 2000  # Сколько символов текста ошибки попадает в комментарий карточки
 
@@ -475,8 +509,9 @@ class HookHandler(BaseHTTPRequestHandler):
         self.reply(202, {"status": "queued", "bug": bug_id, "tags": queued, DUPLICATE_PARAM: allow_duplicate})
 
     def check_work_item(self, event: dict):
-        """Событие service hook TFS о переносе карточки по доске: проверка бага или исправление (board_checker),
-        а для карточки с тегом AIBackport или Backport в столбце Finalizing - бэкпорт (backport)."""
+        """Событие service hook TFS о переносе карточки по доске: действия столбца, в который ее перенесли
+        ("columns" в config.json) - проверки бага (board_checker) и исправление, а для карточки с тегом
+        AIBackport или Backport - бэкпорт (backport)."""
         backport_id = self.queue_backport(event)
         bug_id, detail, column, card_tags = select_column_move(event)
         if bug_id is None:
@@ -484,34 +519,38 @@ class HookHandler(BaseHTTPRequestHandler):
                 return self.reply(200, {"status": "processed", "bug": backport_id, "backport": True})
             log.debug("Карточка %s: событие пропущено: %s", get_event_item_id(event), detail)
             return self.reply(200, {"status": "ignored", "reason": detail})
-        allow_duplicate = self.query_flag(DUPLICATE_PARAM)
-        repo_tags = set(self.server.runner.repos)
-
-        def fix(bug_id: int, url: str):
-            """Перенос в TODO: исправление в репозиториях тегов, которые стоят на карточке."""
-            tags = sorted(repo_tags & card_tags)
-            if not tags:
-                log.warning("Карточка %s перенесена в %s, но на ней нет ни одного из тегов репозиториев: %s",
-                            bug_id, column, ", ".join(sorted(repo_tags)))
-            # Без ветки в карточке исправление по AICheck не запускается, ветка по умолчанию не берется.
-            self.queue_fix(bug_id, url, tags, allow_duplicate, require_branch=True)
-
-        if not check_board_column(bug_id, detail, column, fix) and backport_id is None:
+        actions = column_actions(self.server.cfg.columns, column)
+        checks = [a for a in actions if a in board_checker.CHECKS]
+        if checks:
+            board_checker.submit_checks(bug_id, detail, column, checks)
+        if FIX_ACTION in actions:
+            self.fix_on_move(bug_id, detail, column, card_tags)
+        if not checks and FIX_ACTION not in actions and backport_id is None:
             log.debug("Карточка %s перенесена в столбец %s, для него действий нет", bug_id, column)
             return self.reply(200, {"status": "ignored", "reason": f"столбец {column!r} не обрабатывается"})
         self.reply(200, {"status": "processed", "bug": bug_id, "column": column, "backport": backport_id is not None})
 
+    def fix_on_move(self, bug_id: int, url: str, column: str, card_tags: set[str]):
+        """Действие FIX_ACTION: исправление в репозиториях тегов, которые стоят на карточке."""
+        repo_tags = set(self.server.runner.repos)
+        tags = sorted(repo_tags & card_tags)
+        if not tags:
+            log.warning("Карточка %s перенесена в %s, но на ней нет ни одного из тегов репозиториев: %s",
+                        bug_id, column, ", ".join(sorted(repo_tags)))
+        # Без ветки в карточке исправление по AICheck не запускается, ветка по умолчанию не берется.
+        self.queue_fix(bug_id, url, tags, self.query_flag(DUPLICATE_PARAM), require_branch=True)
+
     def queue_backport(self, event: dict) -> int | None:
-        """Ставит в очередь бэкпорт, если карточку с тегом AIBackport или Backport перенесли в Finalizing или
-        поставили один из этих тегов на карточку в Finalizing; возвращает номер карточки или None, если бэкпорт
-        не нужен."""
+        """Ставит в очередь бэкпорт, если карточку с тегом AIBackport или Backport перенесли в столбец с действием
+        BACKPORT_ACTION или поставили один из этих тегов на карточку в таком столбце; возвращает номер карточки
+        или None, если бэкпорт не нужен."""
         for tag in BACKPORT_TAGS:
             bug_id, detail, column, _ = select_column_move(event, tag)
-            if bug_id is not None and column.strip().lower() == FINALIZING_COLUMN.lower():
+            if bug_id is not None and BACKPORT_ACTION in column_actions(self.server.cfg.columns, column):
                 break
         else:
             return None
-        if backport.submit(bug_id, detail, self.server.runner.repos):
+        if backport.submit(bug_id, detail, column, self.server.runner.repos):
             log.info("Карточка %s: бэкпорт поставлен в очередь", bug_id)
         else:
             log.info("Карточка %s: бэкпорт уже в очереди, повтор события пропущен", bug_id)
@@ -580,6 +619,7 @@ def main():
     use_models(cfg.model, cfg.slug_model, cfg.model_url, cfg.model_key)
     repos = read_repos(cfg.config.resolve())
     tfs_hosts = read_tfs_hosts(cfg.config.resolve())
+    cfg.columns = read_columns(cfg.config.resolve())
     allow_hosts(tfs_hosts)
     cfg.credentials = os.environ.get("BUGDAN_HOOK_USER", ""), os.environ.get("BUGDAN_HOOK_PASSWORD", "")
 
@@ -609,6 +649,8 @@ def main():
                        f"ветки бэкпорта {', '.join(r.backport_branches) or 'не заданы'})"
                        for t, r in repos.items()))
     log.info("Хосты TFS, на которые разрешены запросы: %s", ", ".join(tfs_hosts))
+    log.info("Действия по столбцам доски: %s", "; ".join(f"{c}: {', '.join(a) or '-'}" for c, a in cfg.columns.items())
+             or "не заданы (секция columns в конфиге)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
