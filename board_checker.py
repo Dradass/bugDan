@@ -14,6 +14,7 @@ import requests
 
 import bug_fixer
 from bug_fixer import ask_claude, usage_summary
+from product_help import Fragment, find_help
 from tfs import (COMMENT_PREFIX, History, PullRequest, WorkItem, add_workitem_comment, create_workitem_comment,
                  find_workitem_comment, get_pull_request, html_to_text, linked_commits, linked_pull_requests,
                  load_history, load_workitem, mention_html, move_to_board_column, set_workitem_tag,
@@ -87,7 +88,7 @@ DESCRIPTION_PROMPT = """Ниже - описание бага. Оцени, смо
 Найдено в версии (Found In Version): {version}
 ---
 {description}
----{references}"""
+---{references}{help}"""
 
 # Дописывается к DESCRIPTION_PROMPT, если описание бага ссылается на другие карточки
 REFERENCES_RULE = """Описание бага ссылается на другие карточки, их описания приведены ниже. Если в описании бага сказано,
@@ -99,6 +100,22 @@ REFERENCES_RULE = """Описание бага ссылается на друг�
 REFERENCE_BLOCK = """
 
 Связанная карточка {url}:
+---
+{text}
+---"""
+
+# Дописывается к DESCRIPTION_PROMPT, если для столбца включена справка (use_help) и в ней нашлись похожие фрагменты
+HELP_RULE = """
+
+Ниже - выдержки из справки по продукту, подобранные автоматически по тексту бага. Они могут быть неполными
+или не относиться к багу. Используй их только чтобы понять упомянутые в описании экраны, настройки и термины:
+если по справке ясно, где и как выполнить шаг, не считай этот шаг непонятным. Не требуй от автора бага
+пересказывать справку и не оценивай саму справку."""
+
+# Фрагмент справки в HELP_RULE
+HELP_FRAGMENT = """
+
+Справка, страница "{title}"{heading} (раздел справки: {section}):
 ---
 {text}
 ---"""
@@ -137,23 +154,25 @@ log = logging.getLogger("bugdan")
 
 # Проверки обращаются к TFS и Claude, поэтому идут в фоне по одной, а сервер сразу отвечает TFS.
 _checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="board-check")
-# Проверка карточки: check(item, url, history, column) возвращает итог для комментария STATUS_HEADER;
-# column - столбец, в который перенесли карточку
-Check = Callable[[WorkItem, str, History, str], str]
-# Проверки, которые ждут запуска: номер карточки -> (имена проверок из CHECKS, ссылка, столбец). У карточки ждут
-# проверки только одного переноса: если карточку быстро двигают по доске, ждущие проверки заменяются проверками
-# для последнего переноса.
-_pending: dict[int, tuple[tuple[str, ...], str, str]] = {}
+# Проверка карточки: check(item, url, history, column, use_help) возвращает итог для комментария STATUS_HEADER;
+# column - столбец, в который перенесли карточку, use_help - использовать ли справку по продукту (настройка "use_help"
+# столбца в config.json; справку использует check_bug_description, остальные проверки флаг пока не используют)
+Check = Callable[[WorkItem, str, History, str, bool], str]
+# Проверки, которые ждут запуска: номер карточки -> (имена проверок из CHECKS, ссылка, столбец, use_help).
+# У карточки ждут проверки только одного переноса: если карточку быстро двигают по доске, ждущие проверки
+# заменяются проверками для последнего переноса.
+_pending: dict[int, tuple[tuple[str, ...], str, str, bool]] = {}
 _pending_lock = threading.Lock()
 
 
-def submit_checks(bug_id: int, url: str, column: str, names: Sequence[str]) -> None:
+def submit_checks(bug_id: int, url: str, column: str, names: Sequence[str], use_help: bool = False) -> None:
     """Ставит в очередь проверки names (ключи CHECKS) карточки, перенесенной в столбец column; они выполнятся
-    по порядку. Если проверки этой карточки уже ждут запуска, они заменяются новыми."""
+    по порядку. use_help - использовать ли в них справку по продукту. Если проверки этой карточки уже ждут запуска,
+    они заменяются новыми."""
     with _pending_lock:
         replaced = bug_id in _pending
-        _pending[bug_id] = (tuple(names), url, column)
-    what = ", ".join(names)
+        _pending[bug_id] = (tuple(names), url, column, use_help)
+    what = ", ".join(names) + (" со справкой" if use_help else "")
     if replaced:
         log.info("Карточка %s: проверки %s (столбец %s) заменили ждущие в очереди проверки этой карточки",
                  bug_id, what, column)
@@ -165,8 +184,8 @@ def submit_checks(bug_id: int, url: str, column: str, names: Sequence[str]) -> N
 def _run_pending(bug_id: int) -> None:
     """Выполняет последние поставленные в очередь проверки карточки."""
     with _pending_lock:
-        names, url, column = _pending.pop(bug_id)
-    _run_check(names, bug_id, url, column)
+        names, url, column, use_help = _pending.pop(bug_id)
+    _run_check(names, bug_id, url, column, use_help)
 
 
 def parse_statuses(comment_html: str) -> dict[str, str]:
@@ -209,7 +228,7 @@ def record_status(item: WorkItem, url: str, column: str, result: str) -> None:
         log.error("Карточка %s: не удалось записать итог проверки в комментарий: %s", item.id, e)
 
 
-def _run_check(names: Sequence[str], bug_id: int, url: str, column: str) -> None:
+def _run_check(names: Sequence[str], bug_id: int, url: str, column: str, use_help: bool = False) -> None:
     """Загружает карточку и ее историю и выполняет для них по порядку проверки names (ключи CHECKS). Их общий итог
     записывается в комментарий STATUS_HEADER: ОК, если пройдены все, иначе итоги непройденных через "; ".
     Проверки пропускаются, если карточку уже унесли из столбца column, в который ее перенесли, или если проверка
@@ -230,7 +249,7 @@ def _run_check(names: Sequence[str], bug_id: int, url: str, column: str) -> None
         # Комментарий с итогами не должен попадать в оценку Claude и в поиск ссылок
         history.comments = [(author, text) for author, text in history.comments
                             if not html_to_text(text).startswith(STATUS_HEADER)]
-        results = [CHECKS[name](item, url, history, column) for name in names]
+        results = [CHECKS[name](item, url, history, column, use_help) for name in names]
         record_status(item, url, column, "; ".join(r for r in results if not is_passed(r)) or STATUS_PASSED)
     except SystemExit as e:  # ask_claude сообщает об ошибке через sys.exit("текст")
         log.error("Карточка %s: ошибка проверки: %s", bug_id, e.code)
@@ -250,14 +269,25 @@ def referenced_items(item: WorkItem) -> list[tuple[str, WorkItem]]:
     return found
 
 
-def description_problems(item: WorkItem, references: list[tuple[str, WorkItem]]) -> list[str]:
-    """Что мешает воспроизвести баг по описанию (с учетом карточек references, на которые оно ссылается),
-    по оценке Claude; пустой список - баг можно воспроизвести."""
+def help_text(fragments: list[Fragment]) -> str:
+    """Блок фрагментов справки для промпта (HELP_RULE); пусто, если фрагментов нет."""
+    if not fragments:
+        return ""
+    return HELP_RULE + "".join(HELP_FRAGMENT.format(
+        title=f.title, heading=f', раздел "{f.heading}"' if f.heading else "", section=f.section or "-", text=f.text)
+        for f in fragments)
+
+
+def description_problems(item: WorkItem, references: list[tuple[str, WorkItem]],
+                         help_fragments: list[Fragment] = ()) -> list[str]:
+    """Что мешает воспроизвести баг по описанию (с учетом карточек references, на которые оно ссылается,
+    и фрагментов справки help_fragments), по оценке Claude; пустой список - баг можно воспроизвести."""
     prompt = DESCRIPTION_PROMPT.format(
         tags=", ".join(item.tags) or "нет", area=item.area or "-", version=item.found_in_version or "не указана",
         description=item.text[:MAX_DESCRIPTION],
         references_rule=REFERENCES_RULE if references else "",
-        references="".join(REFERENCE_BLOCK.format(url=link, text=ref.text[:MAX_REFERENCE]) for link, ref in references))
+        references="".join(REFERENCE_BLOCK.format(url=link, text=ref.text[:MAX_REFERENCE]) for link, ref in references),
+        help=help_text(list(help_fragments)))
     res = ask_claude(Path(__file__).resolve().parent, prompt, DESCRIPTION_MODEL or bug_fixer.MODEL, tools="",
                      max_turns=1)
     log.info("Карточка %s: оценка описания бага: %s", item.id, usage_summary(res))
@@ -268,11 +298,13 @@ def description_problems(item: WorkItem, references: list[tuple[str, WorkItem]])
     return problems or [verdict.strip() or "описание бага непонятно"]
 
 
-def check_bug_description(item: WorkItem, url: str, history: History, column: str) -> str:
-    """Проверяет, что баг можно воспроизвести по описанию (с учетом карточек, на которые оно ссылается; оценивает
-    Claude). Если нет - добавляет в карточку комментарий с упоминанием последнего, кто правил описание бага,
-    и тег WARNING_TAG, если да - снимает этот тег. Возвращает итог для комментария STATUS_HEADER."""
-    if problems := description_problems(item, referenced_items(item)):
+def check_bug_description(item: WorkItem, url: str, history: History, column: str, use_help: bool) -> str:
+    """Проверяет, что баг можно воспроизвести по описанию (с учетом карточек, на которые оно ссылается, а если
+    use_help - и похожих фрагментов справки по продукту; оценивает Claude). Если нет - добавляет в карточку
+    комментарий с упоминанием последнего, кто правил описание бага, и тег WARNING_TAG, если да - снимает этот тег.
+    Возвращает итог для комментария STATUS_HEADER."""
+    fragments = find_help(item.id, item.title, item.text) if use_help else []
+    if problems := description_problems(item, referenced_items(item), fragments):
         person = history.description_editor or history.last_assigned_to
         add_workitem_comment(url, UNCLEAR_DESCRIPTION_COMMENT.format(
             person=mention(url, person), column=html.escape(column),
@@ -474,7 +506,7 @@ def check_solve_evidence(item: WorkItem, url: str, history: History, column: str
     return evidence
 
 
-def check_ready_for_testing(item: WorkItem, url: str, history: History, column: str) -> str:
+def check_ready_for_testing(item: WorkItem, url: str, history: History, column: str, use_help: bool) -> str:
     """Проверяет, что в карточке есть информация о решении бага - pull request (не отмененный) или коммит,
     связанные в секции Development или по ссылке из комментария, либо объяснение в комментарии или тексте бага,
     почему баг не будет исправлен. Если ее нет, в карточку добавляется комментарий."""
@@ -504,7 +536,7 @@ def _check_backport(item: WorkItem, url: str, history: History, column: str) -> 
     return f"{NEEDS_BACKPORT_STATUS} (тег {', '.join(tags)})"
 
 
-def check_closing(item: WorkItem, url: str, history: History, column: str) -> str:
+def check_closing(item: WorkItem, url: str, history: History, column: str, use_help: bool) -> str:
     """Проверка закрытия бага: если на карточке стоит тег бэкпорта (BACKPORT_TAGS), она возвращается в Finalizing,
     где запустится бэкпорт, а в нее добавляется комментарий. Иначе - проверка, что ее pull request завершены
     (отмененные не учитываются), а если их нет или все отменены - что баг исправлен коммитом или в карточке

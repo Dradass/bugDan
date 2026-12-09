@@ -15,7 +15,7 @@
     }
   },
   "columns": {
-    "ReadyForDev": "check_bug_description",
+    "ReadyForDev": {"actions": "check_bug_description", "use_help": true},
     "ReadyForTesting": "check_ready_for_testing",
     "Closed": "check_closing",
     "Finalizing": "backport"

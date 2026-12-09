@@ -8,7 +8,8 @@
 
 Endpoint /check-work-item принимает то же событие для измененного поля Board Column или Tags: для карточек бага
 (с тегом AICheck, если задан board_checker.CHECK_TAG), перенесенных в другой столбец или на которые только что поставили AICheck,
-выполняет действия столбца карточки из секции "columns" config.json: {"<столбец>": "<действие>" или ["<действие>", ...]}.
+выполняет действия столбца карточки из секции "columns" config.json: {"<столбец>": "<действие>" или ["<действие>", ...]}
+или {"<столбец>": {"actions": ..., "use_help": true}} - тогда проверки столбца используют справку по продукту.
 Действия - проверки бага (board_checker.CHECKS: check_bug_description, check_ready_for_testing, check_closing),
 исправление (fix) и бэкпорт (backport): если на карточке бага стоит тег AIBackport или Backport и ее переносят
 в столбец с действием backport (или ставят тег на карточку в таком столбце), изменения ее pull request или коммита
@@ -313,10 +314,18 @@ def read_repos(path: Path) -> dict[str, Repo]:
     return repos
 
 
-def read_columns(path: Path) -> dict[str, tuple[str, ...]]:
-    """Действия по столбцам доски из секции "columns" конфига: {"<столбец>": "<действие>" или ["<действие>", ...]}.
-    Действия - проверки board_checker.CHECKS, BACKPORT_ACTION и FIX_ACTION; повторы убираются. Имена столбцов
-    не различают регистр. Если секции нет, при переносе карточек по доске ничего не выполняется."""
+class Column(NamedTuple):
+    """Настройка столбца доски из секции "columns" конфига."""
+    actions: tuple[str, ...] = ()  # Действия при переносе в столбец, по порядку
+    use_help: bool = False  # Использовать ли в проверках столбца справку по продукту
+
+
+def read_columns(path: Path) -> dict[str, Column]:
+    """Настройки столбцов доски из секции "columns" конфига: {"<столбец>": <действия>} или
+    {"<столбец>": {"actions": <действия>, "use_help": true/false}}, где <действия> - "<действие>" или ["<действие>", ...].
+    Действия - проверки board_checker.CHECKS, BACKPORT_ACTION и FIX_ACTION; повторы убираются. "use_help" - использовать
+    ли в проверках столбца справку по продукту, по умолчанию false. Имена столбцов не различают регистр.
+    Если секции нет, при переносе карточек по доске ничего не выполняется."""
     try:
         columns = json.loads(path.read_text(encoding="utf-8-sig")).get("columns") or {}
     except (OSError, ValueError, AttributeError) as e:
@@ -325,10 +334,16 @@ def read_columns(path: Path) -> dict[str, tuple[str, ...]]:
         raise SystemExit(f'В {path} секция "columns" должна быть словарем {{"<столбец>": "<действие>"}}')
     known = [*board_checker.CHECKS, BACKPORT_ACTION, FIX_ACTION]
     result = {}
-    for column, actions in columns.items():
+    for column, settings in columns.items():
         name = column.strip()
         if not name or name.lower() in {c.lower() for c in result}:
             raise SystemExit(f'В {path} в "columns" пустой или повторяющийся столбец {column!r}')
+        if not isinstance(settings, dict):
+            settings = {"actions": settings}
+        if extra := set(settings) - {"actions", "use_help"}:
+            raise SystemExit(f'В {path} для столбца {column!r} неизвестные настройки: {", ".join(sorted(extra))}; '
+                             'допустимы: actions, use_help')
+        actions, use_help = settings.get("actions"), settings.get("use_help", False)
         if isinstance(actions, str):
             actions = [actions]
         if not isinstance(actions, list) or not all(isinstance(a, str) for a in actions):
@@ -337,13 +352,15 @@ def read_columns(path: Path) -> dict[str, tuple[str, ...]]:
         if unknown := [a for a in actions if a not in known]:
             raise SystemExit(f'В {path} для столбца {column!r} неизвестные действия: {", ".join(map(repr, unknown))}; '
                              f'допустимы: {", ".join(known)}')
-        result[name] = actions
+        if not isinstance(use_help, bool):
+            raise SystemExit(f'В {path} для столбца {column!r} в "use_help" должно быть true или false')
+        result[name] = Column(actions, use_help)
     return result
 
 
-def column_actions(columns: dict[str, tuple[str, ...]], column: str) -> tuple[str, ...]:
-    """Действия столбца column (без учета регистра); пусто, если для него действий нет."""
-    return next((a for name, a in columns.items() if name.lower() == column.strip().lower()), ())
+def column_settings(columns: dict[str, Column], column: str) -> Column:
+    """Настройка столбца column (без учета регистра); без действий, если столбца нет в конфиге."""
+    return next((c for name, c in columns.items() if name.lower() == column.strip().lower()), Column())
 
 
 START_COMMENT = "Исправление запущено по тегу AIFix (репозиторий {tag})."  # Комментарий о начале работы
@@ -519,10 +536,11 @@ class HookHandler(BaseHTTPRequestHandler):
                 return self.reply(200, {"status": "processed", "bug": backport_id, "backport": True})
             log.debug("Карточка %s: событие пропущено: %s", get_event_item_id(event), detail)
             return self.reply(200, {"status": "ignored", "reason": detail})
-        actions = column_actions(self.server.cfg.columns, column)
+        settings = column_settings(self.server.cfg.columns, column)
+        actions = settings.actions
         checks = [a for a in actions if a in board_checker.CHECKS]
         if checks:
-            board_checker.submit_checks(bug_id, detail, column, checks)
+            board_checker.submit_checks(bug_id, detail, column, checks, settings.use_help)
         if FIX_ACTION in actions:
             self.fix_on_move(bug_id, detail, column, card_tags)
         if not checks and FIX_ACTION not in actions and backport_id is None:
@@ -546,7 +564,7 @@ class HookHandler(BaseHTTPRequestHandler):
         или None, если бэкпорт не нужен."""
         for tag in BACKPORT_TAGS:
             bug_id, detail, column, _ = select_column_move(event, tag)
-            if bug_id is not None and BACKPORT_ACTION in column_actions(self.server.cfg.columns, column):
+            if bug_id is not None and BACKPORT_ACTION in column_settings(self.server.cfg.columns, column).actions:
                 break
         else:
             return None
@@ -649,8 +667,9 @@ def main():
                        f"ветки бэкпорта {', '.join(r.backport_branches) or 'не заданы'})"
                        for t, r in repos.items()))
     log.info("Хосты TFS, на которые разрешены запросы: %s", ", ".join(tfs_hosts))
-    log.info("Действия по столбцам доски: %s", "; ".join(f"{c}: {', '.join(a) or '-'}" for c, a in cfg.columns.items())
-             or "не заданы (секция columns в конфиге)")
+    log.info("Действия по столбцам доски: %s",
+             "; ".join(f"{name}: {', '.join(c.actions) or '-'}{' (справка)' if c.use_help else ''}"
+                       for name, c in cfg.columns.items()) or "не заданы (секция columns в конфиге)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,4 @@
+# Окружение поиска по справке (help_index.py): ставится отдельно от окружения bugDan, см. README, «Справка по продукту».
+# На Windows pip ставит torch для CPU, видеокарта не нужна.
+sentence-transformers
+numpy
