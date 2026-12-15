@@ -235,12 +235,19 @@ def main() -> None:
     if args.command == "build":
         build(args.help_dir, args.index_dir, args.model)
         return
+    # В stdout должен попасть только JSON с ответом, а библиотеки пишут туда свое, в том числе при выходе
+    # (например, colorama из tqdm при PYCHARM_HOSTED дописывает сброс цвета "\x1b[0m"). Поэтому на время поиска
+    # stdout процесса направлен в stderr, а ответ пишется в сохраненный дескриптор настоящего stdout.
+    sys.stdout.flush()
+    result_fd = os.dup(1)
+    os.dup2(2, 1)
     try:
         query = args.text if args.text is not None else json.loads(sys.stdin.buffer.read().decode("utf-8"))["text"]
     except (ValueError, KeyError, TypeError) as e:
         raise SystemExit(f'В stdin нужен JSON {{"text": "..."}} в UTF-8: {e!r}')
     result = search(args.index_dir, query, args.top, args.threshold)
-    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    with os.fdopen(result_fd, "wb") as out:
+        out.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
 
 
 if __name__ == "__main__":

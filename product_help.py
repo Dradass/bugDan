@@ -76,7 +76,8 @@ def search_help(query: str) -> tuple[list[Fragment], float | None]:
         fragments = [Fragment(**{k: f[k] for k in Fragment.__dataclass_fields__}) for f in result["fragments"]]
         best = result.get("best_score")
     except (ValueError, KeyError, TypeError, AttributeError) as e:
-        raise HelpError(f"поиск по справке вернул некорректный ответ: {e!r}") from None
+        raise HelpError(f"поиск по справке вернул некорректный ответ: {e!r}, "
+                        f"конец ответа: {stdout[-200:].decode('utf-8', errors='replace')!r}") from None
     if details:
         log.debug("Поиск по справке: %s", details.splitlines()[-1])
     return fragments, best
