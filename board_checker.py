@@ -50,6 +50,16 @@ MAX_REFERENCE = 10000  # Сколько первых символов описа
 PR_LINK_RE = re.compile(r"https?://[^\s\"'<>]+/_git/[^/\s\"'<>]+/pullrequest/\d+", re.IGNORECASE)
 # Ссылка на коммит: https://<сервер>/<коллекция>/<проект>/_git/<репозиторий или его id>/commit/<sha>
 COMMIT_LINK_RE = re.compile(r"https?://[^\s\"'<>]+/_git/[^/\s\"'<>]+/commit/[0-9a-f]{7,40}", re.IGNORECASE)
+# Комментарии бота, которые только повторяют уже найденные ссылки на pull request и коммиты: итоги проверок
+# (UNCLEAR_DESCRIPTION_COMMENT, MISSING_DECISION_COMMENT, UNFINISHED_PR_COMMENT, BACKPORT_REQUIRED_COMMENT)
+# и ошибки бэкпорта (*_COMMENT в backport.py). Ссылки из них не учитываются: иначе pull request, который отвязали
+# от карточки, снова находился бы в комментарии бота о нем, и карточку нельзя было бы закрыть.
+# При правке начала этих шаблонов нужно поправить и выражение.
+BOT_ECHO_RE = re.compile(r"^\[Bugdan\]:[^,]*,\s*(?:карточка перенесена в столбец|баг пока нельзя закрыть"
+                         r"|бэкпорт не выполнен)", re.IGNORECASE)
+# Комментарий бота с итогом бэкпорта (RESULT_COMMENT в backport.py): в первой строке - ссылка на исходный
+# pull request или коммит (повтор, не учитывается), дальше - созданные pull request бэкпорта
+BOT_BACKPORT_RESULT_RE = re.compile(r"^\[Bugdan\]:[^,]*,[^\n]*для бэкпорта изменений из", re.IGNORECASE)
 
 DECISION_PROMPT = """Баг перенесен в столбец "{column}", но с ним не связаны pull request или коммит с исправлением.
 Ниже - комментарии к багу и текст, который дописали в описание бага, с указанием авторов.
@@ -318,10 +328,23 @@ def check_bug_description(item: WorkItem, url: str, history: History, column: st
     return STATUS_PASSED
 
 
+def link_source(comment_html: str) -> str:
+    """Часть HTML комментария, в которой ищутся ссылки на pull request и коммиты: без повторов ссылок
+    в комментариях бота (BOT_ECHO_RE, BOT_BACKPORT_RESULT_RE). Ссылки на pull request, которые бот создал
+    сам (исправление, бэкпорт), учитываются: к карточке они не привязываются."""
+    text = html_to_text(comment_html)
+    if BOT_ECHO_RE.match(text):
+        return ""
+    if BOT_BACKPORT_RESULT_RE.match(text):
+        parts = re.split(r"<br\s*/?>", comment_html, maxsplit=1, flags=re.IGNORECASE)
+        return parts[1] if len(parts) > 1 else ""
+    return comment_html
+
+
 def links_in_comments(comments: list[tuple[dict, str]], pattern: re.Pattern) -> list[str]:
     """Ссылки по шаблону pattern в комментариях карточки, новые первыми, без повторов
-    (ищутся в HTML, чтобы учесть href ссылок)."""
-    links = [link for _, text in reversed(comments) for link in reversed(pattern.findall(text))]
+    (ищутся в HTML, чтобы учесть href ссылок; повторы ссылок в комментариях бота не учитываются - link_source)."""
+    links = [link for _, text in reversed(comments) for link in reversed(pattern.findall(link_source(text)))]
     return list(dict.fromkeys(links))
 
 
